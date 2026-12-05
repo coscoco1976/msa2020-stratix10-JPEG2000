@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+
+# Generated JPEG 2000 source, codestream, and golden artifacts
+vectors/*.ppm
+vectors/*.j2k
+vectors/manifest.json
+vectors-2k/
+comparison.json
