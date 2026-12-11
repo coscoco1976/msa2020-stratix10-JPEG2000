@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Generate the RTL regression codestreams with OpenJPEG.
+
+Writes <out>/<name>.j2k, the OpenJPEG-decoded gold image (<name>.ppm or .pgm)
+and <out>/streams.txt with one line per stream: "<name> <kind> <tol>", where
+kind is "ok" (must decode bit-exact / within tol of OpenJPEG) or "err" (outside
+the supported profile, the RTL must raise an error flag and stop).
+
+The images reuse tools/make_vectors.py patterns (12-bit unsigned). Options
+cover both wavelets, NL 0..5, all five progression orders, odd sizes, one and
+three components, several tile-parts and blocks that are not included.
+"""
+from __future__ import annotations
+
+import argparse
+import random
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from make_vectors import make_planes, write_ppm, MAX_SAMPLE  # noqa: E402
+
+# name, WxH, pattern, ncomp, opj options, kind, tolerance vs OpenJPEG
+QUICK = [
+    ("grad64_53",    "64x64",   "gradient", 3, "-n 6", "ok", 0),
+    ("tex100x75_97", "100x75",  "texture",  3, "-I -r 4 -n 6", "ok", 1),
+    ("rnd64_53_cprl", "64x64",  "random",   3, "-n 6 -p CPRL", "ok", 0),
+]
+FULL = QUICK + [
+    ("ext33x47_53_rpcl", "33x47", "extremes", 3, "-n 5 -p RPCL", "ok", 0),
+    ("lines96x40_97_rlcp", "96x40", "lines",  3, "-I -r 10 -n 3 -p RLCP", "ok", 1),
+    ("gray80x64_53",  "80x64",  "random",   1, "-n 4", "ok", 0),
+    ("grad128x96_97_tp", "128x96", "gradient", 3, "-I -r 8 -n 6 -TP R", "ok", 1),
+    ("white64_53_pcrl", "64x64", "white",   3, "-n 6 -p PCRL", "ok", 0),
+    ("black64_97",   "64x64",   "black",    3, "-I -r 4 -n 6", "ok", 1),
+    ("rnd200x130_97", "200x130", "random",  3, "-I -r 20 -n 6", "ok", 1),
+    ("tex48_53_nl0", "48x48",   "texture",  3, "-n 1", "ok", 0),
+    ("grad160x120_97_q", "160x120", "gradient", 3, "-I -r 2 -n 5 -p CPRL", "ok", 1),
+    # outside the supported profile: must fail closed
+    ("err_cblk64",   "64x64",   "gradient", 3, "-n 6 -b 64,64", "err", 0),
+    ("err_sop",      "64x64",   "gradient", 3, "-n 6 -SOP", "err", 0),
+    ("err_layers",   "64x64",   "gradient", 3, "-I -r 20,10,4 -n 6", "err", 0),
+    ("err_precinct", "128x128", "gradient", 3, "-n 6 -c [64,64]", "err", 0),
+]
+
+
+def write_pgm(path: Path, w: int, h: int, plane: list[int]) -> None:
+    with path.open("wb") as f:
+        f.write(f"P5\n{w} {h}\n{MAX_SAMPLE}\n".encode("ascii"))
+        for v in plane:
+            f.write(struct.pack(">H", v))
+
+
+def run(argv: list[str]) -> None:
+    r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode:
+        raise SystemExit(f"command failed: {' '.join(argv)}\n{r.stdout}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--seed", type=int, default=20261211)
+    args = ap.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for i, (name, size, pattern, ncomp, opts, kind, tol) in enumerate(QUICK if args.quick else FULL):
+        w, h = map(int, size.split("x"))
+        planes = make_planes(pattern, w, h, args.seed + i)
+        ext = "ppm" if ncomp == 3 else "pgm"
+        src = args.out / f"{name}.src.{ext}"
+        if ncomp == 3:
+            write_ppm(src, w, h, planes)
+        else:
+            write_pgm(src, w, h, planes[0])
+        j2k = args.out / f"{name}.j2k"
+        run(["opj_compress", "-i", str(src), "-o", str(j2k), "-b", "32,32", "-mct", "0",
+             *opts.split()])
+        if kind == "ok":
+            run(["opj_decompress", "-i", str(j2k), "-o", str(args.out / f"{name}.{ext}")])
+        lines.append(f"{name} {kind} {tol}")
+    if not args.quick:
+        # truncated codestream (cut inside the tile data)
+        d = (args.out / "grad64_53.j2k").read_bytes()
+        (args.out / "err_trunc.j2k").write_bytes(d[: len(d) * 3 // 5])
+        lines.append("err_trunc err 0")
+        # corrupted tile data (random bytes in the packet data): any outcome but a hang
+        rng = random.Random(args.seed)
+        d = bytearray((args.out / "tex100x75_97.j2k").read_bytes())
+        sod = d.find(b"\xff\x93") + 2
+        for _ in range(40):
+            p = rng.randrange(sod, len(d) - 2)
+            d[p] = rng.randrange(256)
+        (args.out / "fuzz_tex.j2k").write_bytes(bytes(d))
+        lines.append("fuzz_tex fuzz 0")
+    (args.out / "streams.txt").write_text("\n".join(lines) + "\n")
+    print(f"{len(lines)} streams in {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

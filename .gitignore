@@ -7,3 +7,4 @@ vectors/*.j2k
 vectors/manifest.json
 vectors-2k/
 comparison.json
+build/
