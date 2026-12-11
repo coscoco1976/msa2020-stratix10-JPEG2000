@@ -1,9 +1,11 @@
 # MSA-2020 JPEG 2000 DCI Decoder — Test Data and Acceptance Plan
 
 This repository is the development space for a future MSA-2020 / Stratix 10
-JPEG 2000 hardware decoder. **This initial commit creates test-vector and
-software-reference tooling only; it does not implement RTL or claim DCI
-conformance.**
+JPEG 2000 hardware decoder. It holds test-vector tooling, a Python reference
+decoder (`tools/j2kref`) and functional (v0) RTL for the data path from
+codestream parsing to the inverse DWT, see [rtl/README.md](rtl/README.md) and
+`tools/rtl/regress.sh`. **It does not claim DCI conformance, real-time
+throughput or timing closure yet.**
 
 ## Target profile (to be verified against the current normative documents)
 
