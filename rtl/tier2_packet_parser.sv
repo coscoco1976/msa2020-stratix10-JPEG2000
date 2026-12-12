@@ -4,19 +4,36 @@
 //
 // Input: coding parameters from codestream_parser and the concatenated tile
 // body bytes. Output: one command per code-block, in packet order and, within a
-// packet, subband by subband in raster order, followed by exactly cmd_nbytes
-// body bytes on o_*. The command fields match t1_core's cmd_* inputs plus the
+// packet, subband by subband in raster order inside the precinct, followed by
+// exactly cmd_nbytes body bytes on o_*. The command fields match t1_core's cmd_* inputs plus the
 // block's position (component, resolution, subband index, code-block grid x/y).
 //
 // Every code-block of every packet is emitted, including blocks that are not
 // included (npasses = 0, nbytes = 0): the downstream coef_writer then writes
 // zeros, so the coefficient store never keeps data from an earlier frame.
 //
-// Profile (same as codestream_parser): one tile, one quality layer, one
-// precinct per resolution, 32x32 code-blocks, no SOP/EPH. With one layer every
-// code-block is coded at most once, so Lblock and the tag trees are per packet.
-// Progressions LRCP/RLCP/RPCL reduce to resolution-major order, PCRL/CPRL to
-// component-major order.
+// Profile (same as codestream_parser): one tile at the origin, one quality
+// layer, 32x32 code-blocks, no SOP/EPH. With one layer every code-block is
+// coded at most once, so Lblock and the tag trees are per packet.
+//
+// Precincts: cfg_pp holds {PPy, PPx} per resolution (15 = one precinct). A
+// precinct of resolution r covers 2^(PPx - (r > 0)) samples of each subband,
+// i.e. a whole number of 32x32 code-blocks (the parser rejects smaller ones);
+// DCI 2K/4K use PPx = PPy = 7 at r = 0 and 8 above (128 / 256).
+//
+// Packet order: the progression list cfg_poc (cfg_npoc entries, from POC, or
+// the single COD progression) is walked entry by entry. Each entry gives a
+// resolution range [rs, re) and component range [cs, ce) (clamped to NL+1 and
+// the component count) and an order:
+//   LRCP / RLCP  r, c, precinct (raster)
+//   RPCL         r, precinct (raster), c
+//   PCRL         y, x, c, r      (positions on the reference grid)
+//   CPRL         c, y, x, r
+// In PCRL/CPRL the position steps by the smallest precinct size on the
+// reference grid, 2^min(PPx_r + NL - r); resolution r has a packet at (x, y)
+// when both are multiples of 2^(PP_r + NL - r) (OpenJPEG pi.c, tile at the
+// origin, no subsampling). The parser guarantees the entries cover every
+// (r, c) pair exactly once.
 //
 // Packet header decoding follows OpenJPEG: inclusion tag tree with threshold
 // 1, zero bit-plane tag tree, number-of-passes codewords, Lblock increments,
@@ -28,12 +45,13 @@
 // numbps = guard + expn_b - zero_bitplanes (= Mb + 1 - zbp). numbps <= 0 for an
 // included block sets err_range (sticky, review v1.0 4.2) and numbps = 1.
 //
-// err_code: 1 subband larger than MAXCB x MAXCB code-blocks or packet with more
-// than MAX_DESC code-blocks, 2 tile data ended inside a packet, 3 zero bit-plane
+// err_code: 1 precinct larger than MAXCB x MAXCB code-blocks, subband wider or
+// taller than 128 code-blocks, or packet with more than MAX_DESC code-blocks, 2 tile data ended inside a packet, 3 zero bit-plane
 // tag tree overflow, 4 code-block length >= 65536 bytes.
 module tier2_packet_parser #(
     parameter integer MAXCB    = 64,     // max code-blocks per subband row/column
-    parameter integer MAX_DESC = 8192    // max code-blocks per packet
+    parameter integer MAX_DESC = 8192,   // max code-blocks per packet
+    parameter integer NPOC     = 8       // progression entries
 ) (
     input  wire              clk,
     input  wire              rst,
@@ -43,9 +61,11 @@ module tier2_packet_parser #(
     input  wire [15:0]       cfg_height,
     input  wire [1:0]        cfg_ncomp,
     input  wire [2:0]        cfg_nl,
-    input  wire [2:0]        cfg_prog,
     input  wire [2:0]        cfg_guard,
     input  wire [19*5-1:0]   cfg_expn,
+    input  wire [7*8-1:0]    cfg_pp,      // {PPy, PPx} per resolution
+    input  wire [3:0]        cfg_npoc,    // progression entries (1..NPOC)
+    input  wire [NPOC*13-1:0] cfg_poc,    // {prog[2:0], ce[1:0], cs[1:0], re[2:0], rs[2:0]}
 
     input  wire [7:0]        t_data,
     input  wire              t_valid,
@@ -108,6 +128,9 @@ module tier2_packet_parser #(
     localparam [4:0] S_DONE  = 5'd25;
     localparam [4:0] S_ERR   = 5'd26;
     localparam [4:0] S_TTD   = 5'd27;
+    localparam [4:0] S_ENT   = 5'd28;
+    localparam [4:0] S_CAND  = 5'd29;
+    localparam [4:0] S_ADV   = 5'd30;
 
     // return points of the tag tree and multi-bit reads
     localparam [2:0] R_INC  = 3'd0;
@@ -122,18 +145,27 @@ module tier2_packet_parser #(
     // packet loop
     reg [2:0]  p_r;
     reg [1:0]  p_c;
+    reg [15:0] p_px, p_py;    // precinct column / row in resolution p_r
+    reg [31:0] pos_x, pos_y;  // reference-grid position (PCRL, CPRL)
     reg        present;
+
+    // current progression entry
+    reg [3:0]  e_i;
+    reg [2:0]  e_rs, e_re, e_prog;
+    reg [1:0]  e_cs, e_ce;
 
     // the (up to) three subbands of the current packet
     reg [15:0] bw   [0:2];
     reg [15:0] bh   [0:2];
-    reg [CBW-1:0] ncbx [0:2];
-    reg [CBW-1:0] ncby [0:2];
+    reg [7:0]  px0  [0:2];    // precinct code-block range of each band slot
+    reg [7:0]  py0  [0:2];
+    reg [7:0]  px1  [0:2];
+    reg [7:0]  py1  [0:2];
     reg [1:0]  bi;            // current band slot
     reg [1:0]  nbnd;          // bands in packet (1 or 3)
 
-    // code-block loop
-    reg [CBW-1:0] cx, cy;
+    // code-block loop (global code-block grid position in the subband)
+    reg [7:0]     cx, cy;
     reg [KW-1:0]  k;          // block index in packet (header pass)
     reg [KW-1:0]  ke;         // block index in packet (emit pass)
 
@@ -212,28 +244,98 @@ module tier2_packet_parser #(
     wire [15:0] d_hi_w = bdim(cfg_width,  nb_lvl, 1'b1);
     wire [15:0] d_hi_h = bdim(cfg_height, nb_lvl, 1'b1);
 
+    // ------------------------------------------------ precincts and positions
+    wire [2:0]  lvl_r = cfg_nl - p_r;                      // resolution level
+    wire [3:0]  ppx_r = cfg_pp[{3'd0, p_r} * 8 +: 4];
+    wire [3:0]  ppy_r = cfg_pp[{3'd0, p_r} * 8 + 4 +: 4];
+    wire [15:0] rw_r  = bdim(cfg_width,  lvl_r, 1'b0);
+    wire [15:0] rh_r  = bdim(cfg_height, lvl_r, 1'b0);
+    wire [31:0] pw_r  = ({16'd0, rw_r} + (32'd1 << ppx_r) - 32'd1) >> ppx_r;
+    wire [31:0] ph_r  = ({16'd0, rh_r} + (32'd1 << ppy_r) - 32'd1) >> ppy_r;
+    wire [4:0]  sx_r  = {1'b0, ppx_r} + {2'd0, lvl_r};
+    wire [4:0]  sy_r  = {1'b0, ppy_r} + {2'd0, lvl_r};
+    wire        al_x  = ((pos_x & ((32'd1 << sx_r) - 32'd1)) == 32'd0);
+    wire        al_y  = ((pos_y & ((32'd1 << sy_r) - 32'd1)) == 32'd0);
+    // band-domain precinct exponent minus the code-block exponent
+    wire [3:0]  pbx   = ppx_r - ((p_r != 3'd0) ? 4'd6 : 4'd5);
+    wire [3:0]  pby   = ppy_r - ((p_r != 3'd0) ? 4'd6 : 4'd5);
+
+    // smallest precinct step on the reference grid over all resolutions
+    reg [4:0] sxmin, symin;
+    integer   q;
+    always @* begin
+        sxmin = 5'd31;
+        symin = 5'd31;
+        for (q = 0; q < 7; q = q + 1) begin
+            if (q <= {29'd0, cfg_nl}) begin
+                if ({1'b0, cfg_pp[q*8 +: 4]} + 5'(cfg_nl) - 5'(q) < sxmin)
+                    sxmin = {1'b0, cfg_pp[q*8 +: 4]} + 5'(cfg_nl) - 5'(q);
+                if ({1'b0, cfg_pp[q*8 + 4 +: 4]} + 5'(cfg_nl) - 5'(q) < symin)
+                    symin = {1'b0, cfg_pp[q*8 + 4 +: 4]} + 5'(cfg_nl) - 5'(q);
+            end
+        end
+    end
+    wire [31:0] nx_x = pos_x + (32'd1 << sxmin);
+    wire [31:0] nx_y = pos_y + (32'd1 << symin);
+    wire        end_x = (nx_x >= {16'd0, cfg_width});
+    wire        end_y = (nx_y >= {16'd0, cfg_height});
+
+    // entry fields
+    wire [12:0] ent     = cfg_poc[e_i * 13 +: 13];
+    wire [2:0]  nl1     = cfg_nl + 3'd1;
+    wire [2:0]  ent_re  = (ent[5:3] > nl1) ? nl1 : ent[5:3];
+    wire [1:0]  ent_ce  = (ent[9:8] > cfg_ncomp) ? cfg_ncomp : ent[9:8];
+    wire        last_r  = (p_r + 3'd1 == e_re);
+    wire        last_c  = (p_c + 2'd1 == e_ce);
+    wire        last_px = ({16'd0, p_px} + 32'd1 >= pw_r);
+    wire        last_py = ({16'd0, p_py} + 32'd1 >= ph_r);
+
     wire [1:0] orient = (p_r == 3'd0) ? 2'd0 : (bi + 2'd1);
     wire [4:0] bidx   = (p_r == 3'd0) ? 5'd0 : (5'd3 * {2'd0, p_r - 3'd1} + {3'd0, bi} + 5'd1);
     wire [4:0] expn_b = cfg_expn[bidx*5 +: 5];
 
     // code-block counts of the three band slots (valid in S_PCHK)
+    // whole-subband code-block counts and the precinct's code-block range
     wire [11:0] ccnt_x [0:2];
     wire [11:0] ccnt_y [0:2];
+    wire [11:0] pc_x0 [0:2];
+    wire [11:0] pc_y0 [0:2];
+    wire [11:0] pc_x1 [0:2];
+    wire [11:0] pc_y1 [0:2];
     genvar g;
     generate
         for (g = 0; g < 3; g = g + 1) begin : g_cnt
+            wire [31:0] sx0 = {16'd0, p_px} << pbx;
+            wire [31:0] sy0 = {16'd0, p_py} << pby;
+            wire [31:0] sx1 = sx0 + (32'd1 << pbx);
+            wire [31:0] sy1 = sy0 + (32'd1 << pby);
             assign ccnt_x[g] = 12'(({1'b0, bw[g]} + 17'd31) >> 5);
             assign ccnt_y[g] = 12'(({1'b0, bh[g]} + 17'd31) >> 5);
+            assign pc_x0[g]  = (sx0 >= {20'd0, ccnt_x[g]}) ? ccnt_x[g] : sx0[11:0];
+            assign pc_y0[g]  = (sy0 >= {20'd0, ccnt_y[g]}) ? ccnt_y[g] : sy0[11:0];
+            assign pc_x1[g]  = (sx1 >= {20'd0, ccnt_x[g]}) ? ccnt_x[g] : sx1[11:0];
+            assign pc_y1[g]  = (sy1 >= {20'd0, ccnt_y[g]}) ? ccnt_y[g] : sy1[11:0];
         end
     endgenerate
-    wire [24:0] ccnt_tot = {13'd0, ccnt_x[0]} * {13'd0, ccnt_y[0]} +
-                           {13'd0, ccnt_x[1]} * {13'd0, ccnt_y[1]} +
-                           {13'd0, ccnt_x[2]} * {13'd0, ccnt_y[2]};
+    wire [11:0] pcnt_x [0:2];
+    wire [11:0] pcnt_y [0:2];
+    assign pcnt_x[0] = pc_x1[0] - pc_x0[0];
+    assign pcnt_x[1] = pc_x1[1] - pc_x0[1];
+    assign pcnt_x[2] = pc_x1[2] - pc_x0[2];
+    assign pcnt_y[0] = pc_y1[0] - pc_y0[0];
+    assign pcnt_y[1] = pc_y1[1] - pc_y0[1];
+    assign pcnt_y[2] = pc_y1[2] - pc_y0[2];
+    wire [24:0] pcnt_tot = {13'd0, pcnt_x[0]} * {13'd0, pcnt_y[0]} +
+                           {13'd0, pcnt_x[1]} * {13'd0, pcnt_y[1]} +
+                           {13'd0, pcnt_x[2]} * {13'd0, pcnt_y[2]};
     /* verilator lint_off WIDTHEXPAND */
-    wire too_big = (ccnt_x[0] > MAXCB) || (ccnt_y[0] > MAXCB) ||
-                   (ccnt_x[1] > MAXCB) || (ccnt_y[1] > MAXCB) ||
-                   (ccnt_x[2] > MAXCB) || (ccnt_y[2] > MAXCB) ||
-                   (ccnt_tot > MAX_DESC);
+    wire too_big = (pcnt_x[0] > MAXCB) || (pcnt_y[0] > MAXCB) ||
+                   (pcnt_x[1] > MAXCB) || (pcnt_y[1] > MAXCB) ||
+                   (pcnt_x[2] > MAXCB) || (pcnt_y[2] > MAXCB) ||
+                   (ccnt_x[0] > 128) || (ccnt_y[0] > 128) ||
+                   (ccnt_x[1] > 128) || (ccnt_y[1] > 128) ||
+                   (ccnt_x[2] > 128) || (ccnt_y[2] > 128) ||
+                   (pcnt_tot > MAX_DESC);
     /* verilator lint_on WIDTHEXPAND */
 
     // ---------------------------------------------------------------- bit reader
@@ -261,15 +363,17 @@ module tier2_packet_parser #(
     assign o_data  = t_data;
 
     // tag tree address of the current level
-    wire [CBW-1:0] tx = cx >> tt_lvl;
-    wire [CBW-1:0] ty = cy >> tt_lvl;
+    wire [7:0]     rx = cx - px0[bi];
+    wire [7:0]     ry = cy - py0[bi];
+    wire [CBW-1:0] tx = CBW'(rx >> tt_lvl);
+    wire [CBW-1:0] ty = CBW'(ry >> tt_lvl);
     wire [TA-1:0]  tt_addr = loff[tt_lvl[$clog2(LV)-1:0]] +
                              TA'(ty * lw[tt_lvl[$clog2(LV)-1:0]]) + TA'(tx);
 
     // emit-side numbps
     wire [7:0] numbps_s = {5'd0, cfg_guard} + {3'd0, expn_b} - {2'd0, desc_rd[29:24]};
-    wire [15:0] bw_left = bw[bi] - 16'({cx, 5'd0});
-    wire [15:0] bh_left = bh[bi] - 16'({cy, 5'd0});
+    wire [15:0] bw_left = bw[bi] - {3'd0, cx, 5'd0};
+    wire [15:0] bh_left = bh[bi] - {3'd0, cy, 5'd0};
     wire [5:0] bw_rem = (bw_left >= 16'd32) ? 6'd32 : bw_left[5:0];
     wire [5:0] bh_rem = (bh_left >= 16'd32) ? 6'd32 : bh_left[5:0];
     wire [7:0] numbps_nc = {5'd0, cfg_guard} + {3'd0, expn_b};
@@ -295,6 +399,16 @@ module tier2_packet_parser #(
             state      <= S_IDLE;
             p_r        <= 3'd0;
             p_c        <= 2'd0;
+            p_px       <= 16'd0;
+            p_py       <= 16'd0;
+            pos_x      <= 32'd0;
+            pos_y      <= 32'd0;
+            e_i        <= 4'd0;
+            e_rs       <= 3'd0;
+            e_re       <= 3'd0;
+            e_cs       <= 2'd0;
+            e_ce       <= 2'd0;
+            e_prog     <= 3'd0;
             present    <= 1'b0;
             bi         <= 2'd0;
             nbnd       <= 2'd0;
@@ -341,7 +455,8 @@ module tier2_packet_parser #(
             err_code   <= 8'd0;
             err_range  <= 1'b0;
             for (i = 0; i < 3; i = i + 1) begin
-                bw[i] <= 16'd0; bh[i] <= 16'd0; ncbx[i] <= '0; ncby[i] <= '0;
+                bw[i] <= 16'd0; bh[i] <= 16'd0;
+                px0[i] <= 8'd0; py0[i] <= 8'd0; px1[i] <= 8'd0; py1[i] <= 8'd0;
             end
             for (i = 0; i < LV; i = i + 1) begin
                 lw[i] <= '0; loff[i] <= '0;
@@ -358,9 +473,113 @@ module tier2_packet_parser #(
 
             case (state)
             S_IDLE: if (cfg_valid) begin
-                p_r   <= 3'd0;
-                p_c   <= 2'd0;
-                state <= S_PKT;
+                e_i   <= 4'd0;
+                state <= S_ENT;
+            end
+
+            // ------------------------------------------------ packet sequence
+            S_ENT: begin
+                if (e_i == cfg_npoc || e_i == 4'(NPOC)) begin
+                    state <= S_DRAIN;
+                end else if (ent[2:0] >= ent_re || ent[7:6] >= ent_ce) begin
+                    e_i <= e_i + 4'd1;                     // empty entry
+                end else begin
+                    e_rs   <= ent[2:0];
+                    e_re   <= ent_re;
+                    e_cs   <= ent[7:6];
+                    e_ce   <= ent_ce;
+                    e_prog <= ent[12:10];
+                    p_r    <= ent[2:0];
+                    p_c    <= ent[7:6];
+                    p_px   <= 16'd0;
+                    p_py   <= 16'd0;
+                    pos_x  <= 32'd0;
+                    pos_y  <= 32'd0;
+                    state  <= S_CAND;
+                end
+            end
+            S_CAND: begin
+                if (e_prog == 3'd3 || e_prog == 3'd4) begin
+                    // position orders: packet if (x, y) is a precinct origin of r
+                    if (al_x && al_y) begin
+                        p_px  <= 16'(pos_x >> sx_r);
+                        p_py  <= 16'(pos_y >> sy_r);
+                        state <= S_PKT;
+                    end else begin
+                        state <= S_ADV;
+                    end
+                end else begin
+                    state <= S_PKT;
+                end
+            end
+            S_ADV: begin
+                state <= S_CAND;
+                case (e_prog)
+                3'd0, 3'd1: begin                          // LRCP, RLCP: r, c, p
+                    if (!last_px) p_px <= p_px + 16'd1;
+                    else begin
+                        p_px <= 16'd0;
+                        if (!last_py) p_py <= p_py + 16'd1;
+                        else begin
+                            p_py <= 16'd0;
+                            if (!last_c) p_c <= p_c + 2'd1;
+                            else begin
+                                p_c <= e_cs;
+                                if (!last_r) p_r <= p_r + 3'd1;
+                                else begin e_i <= e_i + 4'd1; state <= S_ENT; end
+                            end
+                        end
+                    end
+                end
+                3'd2: begin                                // RPCL: r, p, c
+                    if (!last_c) p_c <= p_c + 2'd1;
+                    else begin
+                        p_c <= e_cs;
+                        if (!last_px) p_px <= p_px + 16'd1;
+                        else begin
+                            p_px <= 16'd0;
+                            if (!last_py) p_py <= p_py + 16'd1;
+                            else begin
+                                p_py <= 16'd0;
+                                if (!last_r) p_r <= p_r + 3'd1;
+                                else begin e_i <= e_i + 4'd1; state <= S_ENT; end
+                            end
+                        end
+                    end
+                end
+                3'd3: begin                                // PCRL: y, x, c, r
+                    if (!last_r) p_r <= p_r + 3'd1;
+                    else begin
+                        p_r <= e_rs;
+                        if (!last_c) p_c <= p_c + 2'd1;
+                        else begin
+                            p_c <= e_cs;
+                            if (!end_x) pos_x <= nx_x;
+                            else begin
+                                pos_x <= 32'd0;
+                                if (!end_y) pos_y <= nx_y;
+                                else begin e_i <= e_i + 4'd1; state <= S_ENT; end
+                            end
+                        end
+                    end
+                end
+                default: begin                             // CPRL: c, y, x, r
+                    if (!last_r) p_r <= p_r + 3'd1;
+                    else begin
+                        p_r <= e_rs;
+                        if (!end_x) pos_x <= nx_x;
+                        else begin
+                            pos_x <= 32'd0;
+                            if (!end_y) pos_y <= nx_y;
+                            else begin
+                                pos_y <= 32'd0;
+                                if (!last_c) p_c <= p_c + 2'd1;
+                                else begin e_i <= e_i + 4'd1; state <= S_ENT; end
+                            end
+                        end
+                    end
+                end
+                endcase
             end
 
             // ------------------------------------------------ packet setup
@@ -382,8 +601,10 @@ module tier2_packet_parser #(
             end
             S_PCHK: begin
                 for (i = 0; i < 3; i = i + 1) begin
-                    ncbx[i] <= CBW'(ccnt_x[i]);
-                    ncby[i] <= CBW'(ccnt_y[i]);
+                    px0[i] <= pc_x0[i][7:0];
+                    py0[i] <= pc_y0[i][7:0];
+                    px1[i] <= pc_x1[i][7:0];
+                    py1[i] <= pc_y1[i][7:0];
                 end
                 if (too_big) begin
                     state    <= S_ERR;
@@ -392,7 +613,7 @@ module tier2_packet_parser #(
                 end else if ((ccnt_x[0] == 12'd0 || ccnt_y[0] == 12'd0) &&
                              (ccnt_x[1] == 12'd0 || ccnt_y[1] == 12'd0) &&
                              (ccnt_x[2] == 12'd0 || ccnt_y[2] == 12'd0)) begin
-                    state <= S_NEXT;               // empty precinct: no packet
+                    state <= S_NEXT;               // empty resolution: no packet
                 end else begin
                     state <= S_PRES;
                 end
@@ -408,11 +629,11 @@ module tier2_packet_parser #(
             S_BSET: begin
                 if (bi == nbnd) begin
                     state <= S_ALIGN;
-                end else if (ncbx[bi] == '0 || ncby[bi] == '0) begin
+                end else if (px1[bi] == px0[bi] || py1[bi] == py0[bi]) begin
                     bi <= bi + 2'd1;
                 end else begin
-                    gw      <= ncbx[bi];
-                    gh      <= ncby[bi];
+                    gw      <= CBW'(px1[bi] - px0[bi]);
+                    gh      <= CBW'(py1[bi] - py0[bi]);
                     nlev    <= 4'd0;
                     nnodes  <= '0;
                     state   <= S_LVL;
@@ -433,8 +654,8 @@ module tier2_packet_parser #(
             S_CLR: begin
                 clr_i <= clr_i + 1'b1;
                 if (clr_i == nnodes - 1'b1) begin
-                    cx    <= '0;
-                    cy    <= '0;
+                    cx    <= px0[bi];
+                    cy    <= py0[bi];
                     state <= S_BLK;
                 end
             end
@@ -581,9 +802,9 @@ module tier2_packet_parser #(
                 state <= S_NBLK;
             end
             S_NBLK: begin
-                if (cx == ncbx[bi] - 1'b1) begin
-                    cx <= '0;
-                    if (cy == ncby[bi] - 1'b1) begin
+                if (cx == px1[bi] - 8'd1) begin
+                    cx <= px0[bi];
+                    if (cy == py1[bi] - 8'd1) begin
                         bi    <= bi + 2'd1;
                         state <= S_BSET;
                     end else begin
@@ -616,11 +837,11 @@ module tier2_packet_parser #(
             S_EBSET: begin
                 if (bi == nbnd) begin
                     state <= S_NEXT;
-                end else if (ncbx[bi] == '0 || ncby[bi] == '0) begin
+                end else if (px1[bi] == px0[bi] || py1[bi] == py0[bi]) begin
                     bi <= bi + 2'd1;
                 end else begin
-                    cx    <= '0;
-                    cy    <= '0;
+                    cx    <= px0[bi];
+                    cy    <= py0[bi];
                     state <= S_ERD;
                 end
             end
@@ -637,8 +858,8 @@ module tier2_packet_parser #(
                     cmd_comp    <= p_c;
                     cmd_res     <= p_r;
                     cmd_bidx    <= bidx;
-                    cmd_cbx     <= 7'(cx);
-                    cmd_cby     <= 7'(cy);
+                    cmd_cbx     <= cx[6:0];
+                    cmd_cby     <= cy[6:0];
                     if (present && desc_rd[30]) begin
                         cmd_npasses <= desc_rd[23:16];
                         cmd_nbytes  <= desc_rd[15:0];
@@ -662,9 +883,9 @@ module tier2_packet_parser #(
             S_FWD: begin
                 if (fwd_cnt == 16'd0) begin
                     ke <= ke + 1'b1;
-                    if (cx == ncbx[bi] - 1'b1) begin
-                        cx <= '0;
-                        if (cy == ncby[bi] - 1'b1) begin
+                    if (cx == px1[bi] - 8'd1) begin
+                        cx <= px0[bi];
+                        if (cy == py1[bi] - 8'd1) begin
                             bi    <= bi + 2'd1;
                             state <= S_EBSET;
                         end else begin
@@ -685,28 +906,7 @@ module tier2_packet_parser #(
             end
 
             // ------------------------------------------------ next packet
-            S_NEXT: begin
-                state <= S_PKT;
-                if (cfg_prog == 3'd3 || cfg_prog == 3'd4) begin
-                    // component-major (PCRL, CPRL)
-                    if (p_r == cfg_nl) begin
-                        p_r <= 3'd0;
-                        if (p_c == cfg_ncomp - 2'd1) state <= S_DRAIN;
-                        else p_c <= p_c + 2'd1;
-                    end else begin
-                        p_r <= p_r + 3'd1;
-                    end
-                end else begin
-                    // resolution-major (LRCP, RLCP, RPCL)
-                    if (p_c == cfg_ncomp - 2'd1) begin
-                        p_c <= 2'd0;
-                        if (p_r == cfg_nl) state <= S_DRAIN;
-                        else p_r <= p_r + 3'd1;
-                    end else begin
-                        p_c <= p_c + 2'd1;
-                    end
-                end
-            end
+            S_NEXT: state <= S_ADV;
             S_DRAIN: begin
                 // bytes after the last packet are ignored
                 if (starved) begin

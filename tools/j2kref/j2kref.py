@@ -2,8 +2,13 @@
 """Bit-exact software reference for the RTL Tier-1 / coefficient / IDWT path.
 
 Scope is the project's constrained profile: one tile at origin 0, image offset 0,
-one quality layer, default precincts, LRCP, code-block style 0, no ROI, no MCT.
-Anything outside that profile raises an error instead of guessing.
+one quality layer, 32x32 code-blocks, code-block style 0, no ROI. Precincts may be
+given per resolution (the DCI 2K/4K profiles use 128x128 at resolution 0 and
+256x256 above) as long as a precinct covers at least one 32x32 code-block in
+every subband; all five progression orders; a main-header POC whose entries
+cover every (resolution, component) pair exactly once (DCI 4K); MCT 1 (ICT for
+9/7, RCT for 5/3) with three components. Anything outside that profile raises
+an error instead of guessing.
 
 Numerical conventions (these define what the RTL must match bit for bit):
 
@@ -48,6 +53,9 @@ def qconst(v: float) -> int:
 C_ALPHA, C_BETA, C_GAMMA, C_DELTA = (qconst(ALPHA), qconst(BETA), qconst(GAMMA),
                                      qconst(DELTA))
 C_K, C_INVK = qconst(KAPPA), qconst(1.0 / KAPPA)
+# inverse ICT (T.800 G.3, same constants as OpenJPEG opj_mct_decode_real)
+C_ICT_RV, C_ICT_GU, C_ICT_GV, C_ICT_BU = (qconst(1.402), qconst(0.34413),
+                                          qconst(0.71414), qconst(1.772))
 
 
 def fxmul(a: int, c: int) -> int:
@@ -72,7 +80,7 @@ class Codestream:
             raise J2KError("missing SOC")
         pos = 2
         self.tile_parts = []
-        self.precincts = None
+        self.poc = None
         while pos < len(d):
             if d[pos] != 0xFF:
                 raise J2KError(f"expected marker at {pos}")
@@ -87,8 +95,10 @@ class Codestream:
                 self.parse_cod(seg)
             elif m == 0x5C:
                 self.parse_qcd(seg)
-            elif m in (0x53, 0x5D, 0x5E, 0x5F, 0x60, 0x61):
-                raise J2KError(f"unsupported marker FF{m:02X} (COC/QCC/RGN/POC/PPM/PPT)")
+            elif m == 0x5F:
+                self.parse_poc(seg)
+            elif m in (0x53, 0x5D, 0x5E, 0x60, 0x61):
+                raise J2KError(f"unsupported marker FF{m:02X} (COC/QCC/RGN/PPM/PPT)")
             elif m == 0x90:  # SOT
                 isot, psot, tpsot, tnsot = struct.unpack(">HIBB", seg[:8])
                 if isot != 0:
@@ -96,9 +106,11 @@ class Codestream:
                 p = pos + 2 + seglen
                 while d[p:p + 2] != b"\xff\x93":  # skip tile-part markers to SOD
                     mm = d[p + 1]
-                    if mm in (0x52, 0x5C, 0x53, 0x5D, 0x5E, 0x5F, 0x58):
-                        raise J2KError(f"tile-part header marker FF{mm:02X} not supported")
                     ln = struct.unpack(">H", d[p + 2:p + 4])[0]
+                    if mm == 0x5F and self.poc is None:
+                        self.parse_poc(d[p + 4:p + 2 + ln])   # first tile-part only
+                    elif mm in (0x52, 0x5C, 0x53, 0x5D, 0x5E, 0x5F, 0x58):
+                        raise J2KError(f"tile-part header marker FF{mm:02X} not supported")
                     p += 2 + ln
                 body_start = p + 2
                 end = pos + psot if psot else len(d) - 2
@@ -109,6 +121,21 @@ class Codestream:
         if not self.tile_parts:
             raise J2KError("no tile data")
         self.tile_data = b"".join(self.tile_parts)
+        if self.mct and self.ncomp != 3:
+            raise J2KError("MCT needs three components")
+        if self.poc is not None:
+            # entries must cover every (resolution, component) pair exactly once
+            seen = set()
+            for rs, cs_, lye, re, ce, _pr in self.poc:
+                if lye == 0:
+                    continue
+                for r in range(rs, min(re, self.nl + 1)):
+                    for c in range(cs_, min(ce, self.ncomp)):
+                        if (r, c) in seen:
+                            raise J2KError("overlapping POC entries not supported")
+                        seen.add((r, c))
+            if len(seen) != (self.nl + 1) * self.ncomp:
+                raise J2KError("POC entries do not cover every resolution and component")
 
     def parse_siz(self, s: bytes) -> None:
         (_rsiz, xsiz, ysiz, xo, yo, xt, yt, xto, yto, csiz) = struct.unpack(">HIIIIIIIIH", s[:36])
@@ -132,22 +159,56 @@ class Codestream:
         self.xcb, self.ycb = xcb + 2, ycb + 2
         if scod & 0x06:
             raise J2KError("SOP/EPH markers not supported by the reference model")
+        self.nl = s[5]
+        if self.nl > 6:
+            raise J2KError("more than 6 decomposition levels not supported")
+        # precinct exponents (PPx, PPy) per resolution, default 15
+        self.pp = [(15, 15)] * (self.nl + 1)
         if scod & 0x01:
             pp = s[10:10 + self.nl + 1]
-            if any(b != 0xFF for b in pp):
-                raise J2KError("non-default precincts not supported")
+            if len(pp) != self.nl + 1:
+                raise J2KError("COD precinct list too short")
+            self.pp = [(b & 0x0F, b >> 4) for b in pp]
+            for r, (ppx, ppy) in enumerate(self.pp):
+                # a precinct must hold whole 32x32 code-blocks in its subbands
+                lim = 5 if r == 0 else 6
+                if ppx < lim or ppy < lim:
+                    raise J2KError("precinct smaller than a 32x32 code-block not supported")
         if self.progression > 4:
             raise J2KError("bad progression order")
         if self.nl > 6:
             raise J2KError("more than 6 decomposition levels not supported")
         if self.layers != 1:
             raise J2KError("only one quality layer supported")
-        if self.mct:
-            raise J2KError("MCT not supported")
+        if self.mct > 1:
+            raise J2KError("bad MCT value")
         if self.cblksty:
             raise J2KError(f"code-block style 0x{self.cblksty:02x} not supported")
         if (self.xcb, self.ycb) != (5, 5):
             raise J2KError("only 32x32 code-blocks supported")
+
+    def parse_poc(self, s: bytes) -> None:
+        if self.tile_parts or self.poc is not None:
+            raise J2KError("POC after the first tile-part or more than one POC")
+        cw = 2 if self.ncomp > 256 else 1
+        n = 5 + 2 * cw
+        if len(s) == 0 or len(s) % n:
+            raise J2KError("bad POC length")
+        ents = []
+        for i in range(0, len(s), n):
+            e = s[i:i + n]
+            rs = e[0]
+            cs_ = e[1] if cw == 1 else struct.unpack(">H", e[1:3])[0]
+            lye = struct.unpack(">H", e[1 + cw:3 + cw])[0]
+            re = e[3 + cw]
+            ce = e[4 + cw] if cw == 1 else struct.unpack(">H", e[4 + cw:6 + cw])[0]
+            if ce == 0:
+                ce = 256
+            pr = e[4 + 2 * cw]
+            if pr > 4:
+                raise J2KError("bad POC progression")
+            ents.append((rs, cs_, lye, re, ce, pr))
+        self.poc = ents
 
     def parse_qcd(self, s: bytes) -> None:
         sq = s[0]
@@ -304,14 +365,62 @@ class CodeBlock:
         self.lblock = 3
 
 
-def packet_order(cs: Codestream) -> list[tuple[int, int]]:
-    """(res, comp) packet order for one layer and one precinct per resolution.
+def res_precincts(cs: Codestream, r: int) -> tuple[int, int, int, int]:
+    """(PPx, PPy, pw, ph) of resolution r (tile and image at the origin)."""
+    lvl = cs.nl - r
+    rw, rh = ceildiv(cs.width, 1 << lvl), ceildiv(cs.height, 1 << lvl)
+    ppx, ppy = cs.pp[r]
+    return ppx, ppy, ceildiv(rw, 1 << ppx), ceildiv(rh, 1 << ppy)
 
-    LRCP/RLCP/RPCL collapse to resolution-major, PCRL/CPRL to component-major.
+
+def packet_order(cs: Codestream) -> list[tuple[int, int, int]]:
+    """(res, comp, precinct) packet order for one quality layer.
+
+    Same order as OpenJPEG's pi.c for a single tile at the origin without
+    subsampling: position-driven orders visit precinct origins on the
+    reference grid in raster order (y, then x). With a POC the entries are
+    taken one after the other with their resolution/component ranges.
     """
-    if cs.progression in (3, 4):
-        return [(r, c) for c in range(cs.ncomp) for r in range(cs.nl + 1)]
-    return [(r, c) for r in range(cs.nl + 1) for c in range(cs.ncomp)]
+    entries = cs.poc or [(0, 0, 1, cs.nl + 1, cs.ncomp, cs.progression)]
+    order = []
+    for rs, cs_, lye, re, ce, prog in entries:
+        if lye == 0:
+            continue
+        rr = range(rs, min(re, cs.nl + 1))
+        cc = range(cs_, min(ce, cs.ncomp))
+        pos = []   # (y, x, r, precno) of every precinct origin of the range
+        for r in rr:
+            ppx, ppy, pw, ph = res_precincts(cs, r)
+            lvl = cs.nl - r
+            for j in range(ph):
+                for i in range(pw):
+                    pos.append((j << (ppy + lvl), i << (ppx + lvl), r, j * pw + i))
+        if prog in (0, 1):      # LRCP, RLCP
+            order += [(r, c, p) for r in rr for c in cc
+                      for p in range(res_precincts(cs, r)[2] * res_precincts(cs, r)[3])]
+        elif prog == 2:         # RPCL
+            order += [(r, c, p) for (y, x, r, p) in sorted(pos, key=lambda t: (t[2], t[0], t[1]))
+                      for c in cc]
+        elif prog == 3:         # PCRL
+            order += [(r, c, p) for (y, x, r, p), c in
+                      sorted(((t, c) for t in pos for c in cc),
+                             key=lambda u: (u[0][0], u[0][1], u[1], u[0][2]))]
+        else:                   # CPRL
+            order += [(r, c, p) for (y, x, r, p), c in
+                      sorted(((t, c) for t in pos for c in cc),
+                             key=lambda u: (u[1], u[0][0], u[0][1], u[0][2]))]
+    return order
+
+
+def precinct_blocks(cs: Codestream, r: int, band: Band, p: int) -> tuple[int, int, int, int]:
+    """Code-block range (x0, y0, x1, y1) of precinct p of band (grid units)."""
+    ppx, ppy, pw, _ph = res_precincts(cs, r)
+    if r > 0:
+        ppx, ppy = ppx - 1, ppy - 1
+    i, j = p % pw, p // pw
+    sx, sy = 1 << (ppx - 5), 1 << (ppy - 5)     # code-blocks per precinct side
+    x0, y0 = min(i * sx, band.ncbx), min(j * sy, band.ncby)
+    return x0, y0, min(x0 + sx, band.ncbx), min(y0 + sy, band.ncby)
 
 
 def tier2(cs: Codestream) -> list[list[list[list[CodeBlock]]]]:
@@ -319,66 +428,66 @@ def tier2(cs: Codestream) -> list[list[list[list[CodeBlock]]]]:
     d = cs.tile_data
     res_all = [resolutions(cs.width, cs.height, cs.nl) for _ in range(cs.ncomp)]
     blocks = []
-    trees = []
     for c in range(cs.ncomp):
-        bc, tc = [], []
+        bc = []
         for r, bands in enumerate(res_all[c]):
-            br_, tr_ = [], []
-            for band in bands:
-                br_.append([CodeBlock(c, r, band, x, y) for y in range(band.ncby)
-                            for x in range(band.ncbx)])
-                tr_.append((TagTree(band.ncbx, band.ncby), TagTree(band.ncbx, band.ncby))
-                           if band.ncbx and band.ncby else None)
-            bc.append(br_)
-            tc.append(tr_)
+            bc.append([[CodeBlock(c, r, band, x, y) for y in range(band.ncby)
+                        for x in range(band.ncbx)] for band in bands])
         blocks.append(bc)
-        trees.append(tc)
     pos = 0
     layer = 0
-    order = packet_order(cs)
     cs.emit_order = []
-    for r, c in order:
-            bands = res_all[c][r]
-            if all(b.w == 0 or b.h == 0 for b in bands):
-                continue  # empty precinct: no packet
-            br = BitReader(d, pos)
-            present = br.bit()
-            contrib = []
-            if present:
-                for bi, band in enumerate(bands):
-                    if trees[c][r][bi] is None:
-                        continue
-                    inc_t, zbp_t = trees[c][r][bi]
-                    for cb in blocks[c][r][bi]:
-                        if not cb.included:
-                            v = inc_t.decode(br, cb.cbx, cb.cby, layer + 1)
-                            inc = v <= layer
-                        else:
-                            inc = br.bit()
-                        if not inc:
-                            continue
-                        if not cb.included:
-                            cb.zbp = zbp_t.decode(br, cb.cbx, cb.cby, TagTree.UNKNOWN)
-                            if cb.zbp >= TagTree.UNKNOWN:
-                                raise J2KError("zero bit-plane tag tree overflow")
-                            cb.included = True
-                        n = read_numpasses(br)
-                        while br.bit():
-                            cb.lblock += 1
-                        nbits = cb.lblock + (n.bit_length() - 1)
-                        length = br.bits(nbits)
-                        cb.npasses += n
-                        contrib.append((cb, length))
-            pos = br.align()
-            # every code-block of the packet is emitted (a non-included block
-            # decodes to zeros and must still overwrite the coefficient store)
+    cs.packets = []
+    for r, c, p in packet_order(cs):
+        bands = res_all[c][r]
+        if all(b.w == 0 or b.h == 0 for b in bands):
+            continue  # empty resolution: no packet
+        cs.packets.append((r, c, p))
+        # code-blocks of this precinct, per band, raster inside the precinct
+        pblk = []
+        for bi, band in enumerate(bands):
+            x0, y0, x1, y1 = precinct_blocks(cs, r, band, p)
+            pblk.append([(blocks[c][r][bi][y * band.ncbx + x], x - x0, y - y0)
+                         for y in range(y0, y1) for x in range(x0, x1)])
+        br = BitReader(d, pos)
+        present = br.bit()
+        contrib = []
+        if present:
             for bi, band in enumerate(bands):
-                cs.emit_order.extend(blocks[c][r][bi])
-            for cb, length in contrib:
-                cb.data += d[pos:pos + length]
-                pos += length
-            if pos > len(d):
-                raise J2KError("packet body past end of tile")
+                if not pblk[bi]:
+                    continue
+                x0, y0, x1, y1 = precinct_blocks(cs, r, band, p)
+                inc_t, zbp_t = TagTree(x1 - x0, y1 - y0), TagTree(x1 - x0, y1 - y0)
+                for cb, tx, ty in pblk[bi]:
+                    if not cb.included:
+                        v = inc_t.decode(br, tx, ty, layer + 1)
+                        inc = v <= layer
+                    else:
+                        inc = br.bit()
+                    if not inc:
+                        continue
+                    if not cb.included:
+                        cb.zbp = zbp_t.decode(br, tx, ty, TagTree.UNKNOWN)
+                        if cb.zbp >= TagTree.UNKNOWN:
+                            raise J2KError("zero bit-plane tag tree overflow")
+                        cb.included = True
+                    n = read_numpasses(br)
+                    while br.bit():
+                        cb.lblock += 1
+                    nbits = cb.lblock + (n.bit_length() - 1)
+                    length = br.bits(nbits)
+                    cb.npasses += n
+                    contrib.append((cb, length))
+        pos = br.align()
+        # every code-block of the packet is emitted (a non-included block
+        # decodes to zeros and must still overwrite the coefficient store)
+        for lst in pblk:
+            cs.emit_order.extend(cb for cb, _x, _y in lst)
+        for cb, length in contrib:
+            cb.data += d[pos:pos + length]
+            pos += length
+        if pos > len(d):
+            raise J2KError("packet body past end of tile")
     return blocks
 
 
@@ -761,19 +870,49 @@ def decode_image(cs: Codestream, blocks=None):
         m = mallat(cs, planes[c], res_bands, dq)
         mallats_in.append([row[:] for row in m])
         idwt2d(m, cs.width, cs.height, cs.nl, rev)
-        prec = cs.prec[c]
-        mx = (1 << prec) - 1
-        img = []
-        for row in m:
-            o = []
-            for v in row:
-                if not rev:
-                    v = (v + (1 << (FRAC - 1))) >> FRAC
-                v += 0 if cs.signed[c] else (1 << (prec - 1))
-                o.append(min(max(v, 0), mx))
-            img.append(o)
-        outs.append((img, m))
+        outs.append([None, m])
+    for c, img in enumerate(pixel_out(cs, [o[1] for o in outs])):
+        outs[c][0] = img
     return planes, mallats_in, outs, blocks
+
+
+def pixel_px(cs: Codestream, vals: list[int]) -> list[int]:
+    """One pixel: inverse MCT (if any), rounding, DC level shift, clamp.
+
+    Bit-exact contract of rtl/pixel_out.sv. 9/7 values carry FRAC fraction
+    bits; ICT products use the IDWT's fxmul (CFRAC-bit constants).
+    """
+    rev = cs.transform == 1
+    v = list(vals)
+    if cs.mct:
+        y, u, w = v
+        if rev:   # RCT
+            g = y - ((u + w) >> 2)
+            v = [w + g, g, u + g]
+        else:     # ICT
+            v = [y + fxmul(w, C_ICT_RV),
+                 y - fxmul(u, C_ICT_GU) - fxmul(w, C_ICT_GV),
+                 y + fxmul(u, C_ICT_BU)]
+    out = []
+    for c, x in enumerate(v):
+        if not rev:
+            x = (x + (1 << (FRAC - 1))) >> FRAC
+        prec = cs.prec[c]
+        x += 0 if cs.signed[c] else (1 << (prec - 1))
+        lo, hi = ((-(1 << (prec - 1)), (1 << (prec - 1)) - 1) if cs.signed[c]
+                  else (0, (1 << prec) - 1))
+        out.append(min(max(x, lo), hi))
+    return out
+
+
+def pixel_out(cs: Codestream, ms: list[list[list[int]]]) -> list[list[list[int]]]:
+    imgs = [[[0] * cs.width for _ in range(cs.height)] for _ in range(cs.ncomp)]
+    for y in range(cs.height):
+        for x in range(cs.width):
+            px = pixel_px(cs, [ms[c][y][x] for c in range(cs.ncomp)])
+            for c in range(cs.ncomp):
+                imgs[c][y][x] = px[c]
+    return imgs
 
 
 def read_ppm_or_pgm(path: Path) -> tuple[int, int, int, list[list[int]]]:
@@ -924,9 +1063,24 @@ def cmd_vectors(args) -> int:
                 f.write(f"{c:x} {b:x} {base[c][b]:x} {rwords[c][b]:x}\n")
     rev = cs.transform == 1
     W, H = cs.width, cs.height
+    # quantisation parameters as rtl/codestream_parser.sv publishes them
+    # (expanded per subband index), input of rtl/dequant.sv
+    with (od / f"{stem}.quant.txt").open("w") as f:
+        f.write(f"{W} {H} {cs.ncomp} {cs.nl} {int(rev)} {int(bool(cs.mct))}\n")
+        for c in range(cs.ncomp):
+            f.write(f"{cs.prec[c]} {int(bool(cs.signed[c]))}\n")
+        for b in range(3 * cs.nl + 1):
+            nb = cs.nl if b == 0 else cs.nl - (b - 1) // 3
+            expn, mant = cs.band_quant(b, nb)
+            f.write(f"{b} {expn} {mant}\n")
+    # a coefficient that does not fit COEF_W saturates in the store (err_ovf),
+    # so the dequantised values only match the model when nothing saturated
+    lim = (1 << (args.coef_w - 1)) - 1
+    ovf = any(m > lim for cb in cs.emit_order for m in cb.mag)
     meta = {"codestream": Path(args.j2k).name, "width": W, "height": H,
             "ncomp": cs.ncomp, "nl": cs.nl, "reversible": rev, "frac": FRAC,
-            "cfrac": CFRAC, "blocks": nblk, "prec": cs.prec}
+            "cfrac": CFRAC, "blocks": nblk, "prec": cs.prec, "mct": int(bool(cs.mct)),
+            "coef_w": args.coef_w, "coef_ovf": int(ovf)}
     for c in range(cs.ncomp):
         with (od / f"{stem}.c{c}.idwt_in.txt").open("w") as f:
             for row in mallats_in[c]:
@@ -934,6 +1088,9 @@ def cmd_vectors(args) -> int:
         with (od / f"{stem}.c{c}.idwt_out.txt").open("w") as f:
             for row in outs[c][1]:
                 f.write("\n".join(to_hex(v, args.dw) for v in row) + "\n")
+        with (od / f"{stem}.c{c}.pix.txt").open("w") as f:
+            for row in outs[c][0]:
+                f.write("\n".join(f"{v & 0xffff:04x}" for v in row) + "\n")
     (od / f"{stem}.meta.json").write_text(json.dumps(meta, indent=1) + "\n")
     print(f"{stem}: {nblk} code-blocks, {cs.ncomp} components, NL={cs.nl}, "
           f"{'5/3' if rev else '9/7'}")

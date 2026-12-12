@@ -7,7 +7,8 @@
 // random waitrequest on the write master.
 //
 // plusargs: +J2K=<file> +LAYOUT=<layout.txt> +CMEM=<cmem.txt> +NBLK=<n>
-//           [+STALL=<percent>] [+SEED=<n>] [+EXPECT_ERR=1]
+//           [+QUANT=<quant.txt>] [+STALL=<percent>] [+SEED=<n>] [+EXPECT_ERR=1]
+// +QUANT also checks the published image/quantisation parameters.
 module tb_fe;
     parameter integer COEF_W = 16;
     localparam integer NCOMP = 3;
@@ -36,7 +37,7 @@ module tb_fe;
     wire blk_done, t2_done, t1_busy;
     wire err_parse, err_t2, err_range, err_t1, err_ovf;
     wire [7:0] err_parse_code, err_t2_code;
-    wire cfg_valid, cfg_rev;
+    wire cfg_valid, cfg_rev, cfg_mct;
     wire [15:0] cfg_width, cfg_height;
     wire [1:0] cfg_ncomp;
     wire [NCOMP*5-1:0] cfg_prec;
@@ -51,7 +52,7 @@ module tb_fe;
         .cfg_base(cfg_base), .cfg_rwords(cfg_rwords),
         .cfg_valid(cfg_valid), .cfg_width(cfg_width), .cfg_height(cfg_height),
         .cfg_ncomp(cfg_ncomp), .cfg_prec(cfg_prec), .cfg_signed(cfg_signed),
-        .cfg_nl(cfg_nl), .cfg_rev(cfg_rev), .cfg_guard(cfg_guard),
+        .cfg_nl(cfg_nl), .cfg_rev(cfg_rev), .cfg_mct(cfg_mct), .cfg_guard(cfg_guard),
         .cfg_expn(cfg_expn), .cfg_mant(cfg_mant),
         .avm_address(avm_address), .avm_write(avm_write), .avm_writedata(avm_writedata),
         .avm_byteenable(avm_byteenable), .avm_burstcount(avm_burstcount),
@@ -159,6 +160,32 @@ module tb_fe;
                     nbad = nbad + 1;
                 end
             end
+            if ($value$plusargs("QUANT=%s", f_quant)) begin
+                // parameters published to dequant/pixel_out vs tools/j2kref
+                fd = $fopen(f_quant, "r");
+                if (fd == 0) $fatal(1, "cannot open %0s", f_quant);
+                void'($fscanf(fd, "%d %d %d %d %d %d", q_w, q_h, q_nc, q_nl, q_rev, q_mct));
+                if (q_w != cfg_width || q_h != cfg_height || q_nc != cfg_ncomp || q_nl != cfg_nl ||
+                    q_rev != cfg_rev || q_mct != cfg_mct) begin
+                    $display("cfg mismatch: %0d %0d %0d %0d %0d %0d", cfg_width, cfg_height, cfg_ncomp,
+                             cfg_nl, cfg_rev, cfg_mct);
+                    nbad = nbad + 1;
+                end
+                for (c = 0; c < q_nc; c = c + 1) begin
+                    void'($fscanf(fd, "%d %d", q_p, q_s));
+                    if (q_p != cfg_prec[c*5 +: 5] || q_s != cfg_signed[c]) begin
+                        $display("cfg mismatch: comp %0d precision/sign", c);
+                        nbad = nbad + 1;
+                    end
+                end
+                while ($fscanf(fd, "%d %d %d", b, q_e, q_m) == 3)
+                    if (q_e != cfg_expn[b*5 +: 5] || q_m != cfg_mant[b*11 +: 11]) begin
+                        $display("cfg mismatch: band %0d expn %0d mant %0d, exp %0d %0d", b,
+                                 cfg_expn[b*5 +: 5], cfg_mant[b*11 +: 11], q_e, q_m);
+                        nbad = nbad + 1;
+                    end
+                $fclose(fd);
+            end
             if (nblk >= 0 && blocks != nblk) begin
                 $display("blocks stored %0d, expected %0d", blocks, nblk);
                 nbad = nbad + 1;
@@ -177,6 +204,8 @@ module tb_fe;
     reg [63:0] a_v;
     reg [AVW-1:0] w_v;
     integer nexp, nbad;
+    integer q_w, q_h, q_nc, q_nl, q_rev, q_mct, q_p, q_s, q_e, q_m;
+    string f_quant;
 
     initial begin
         stall = 0; seed = 1; nblk = -1; expect_err = 0; dbg = 0;

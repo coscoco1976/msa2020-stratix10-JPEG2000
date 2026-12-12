@@ -15,7 +15,13 @@
 #        tb_t1   t1_core + mq_decoder, every code-block, with and without stalls
 #        tb_idwt idwt97 per component (5/3 and 9/7), random waitrequest/latency
 #        tb_fe   j2k_frontend (codestream_parser -> tier2_packet_parser ->
-#                t1_core -> coef_writer) on the whole .j2k, COEF_W 16 and 32
+#                t1_core -> coef_writer) on the whole .j2k, COEF_W 16 and 32,
+#                and the image/quantisation parameters it publishes
+#        tb_dq   dequant -> idwt97 per component on the model's coefficient
+#                store (COEF_W 16 unless a coefficient saturates there, and 32),
+#                output buffer with an offset and a padded row stride
+#        tb_pix  pixel_out (inverse ICT/RCT, rounding, level shift, clamp) on
+#                the IDWT output, random gaps and backpressure
 #        error streams must raise an error flag; a corrupted stream must not hang
 #
 # Needs: verilator >= 5.0, python3, opj_compress/opj_decompress (OpenJPEG 2.x).
@@ -95,6 +101,9 @@ lint t1_core            "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
 lint coef_writer16      "$RTL/coef_writer.sv"
 lint coef_writer32      -GCOEF_W=32 "$RTL/coef_writer.sv"
 lint idwt97             "$RTL/idwt97.sv"
+lint dequant16          "$RTL/dequant.sv"
+lint dequant32          -GCOEF_W=32 "$RTL/dequant.sv"
+lint pixel_out          "$RTL/pixel_out.sv"
 lint codestream_parser  "$RTL/codestream_parser.sv"
 lint tier2_packet_parser "$RTL/tier2_packet_parser.sv"
 lint j2k_frontend       --top-module j2k_frontend "$RTL/j2k_frontend.sv" \
@@ -156,11 +165,17 @@ FE_SRC=("$ROOT/tb/fe/tb_fe.sv" "$RTL/j2k_frontend.sv" "$RTL/codestream_parser.sv
         "$RTL/tier2_packet_parser.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv" "$RTL/coef_writer.sv")
 build fe16 --top-module tb_fe "${FE_SRC[@]}"
 build fe32 --top-module tb_fe -GCOEF_W=32 "${FE_SRC[@]}"
+build dq16 --top-module tb_dq "$ROOT/tb/dq/tb_dq.sv" "$RTL/dequant.sv" "$RTL/idwt97.sv"
+build dq32 --top-module tb_dq -GCOEF_W=32 "$ROOT/tb/dq/tb_dq.sv" "$RTL/dequant.sv" "$RTL/idwt97.sv"
+build pix  --top-module tb_pix "$ROOT/tb/pix/tb_pix.sv" "$RTL/pixel_out.sv"
 
 SIM_T1="$WORK/obj_t1/sim"
 SIM_IDWT="$WORK/obj_idwt/sim"
 SIM_FE16="$WORK/obj_fe16/sim"
 SIM_FE32="$WORK/obj_fe32/sim"
+SIM_DQ16="$WORK/obj_dq16/sim"
+SIM_DQ32="$WORK/obj_dq32/sim"
+SIM_PIX="$WORK/obj_pix/sim"
 
 say "== t1_core (every code-block)"
 for n in $OKS; do
@@ -182,7 +197,7 @@ say "== front end (codestream -> coefficient store)"
 for n in $OKS; do
     nb=$(grep -c '^B' "$V16/$n.t1.txt")
     run_sim "fe16 $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V16/$n.layout.txt" \
-        +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +STALL=20 +SEED=5
+        +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +QUANT="$V16/$n.quant.txt" +STALL=20 +SEED=5
     if [ "$QUICK" = 0 ]; then
         run_sim "fe16 $n nostall" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V16/$n.layout.txt" \
             +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +STALL=0
@@ -190,6 +205,30 @@ for n in $OKS; do
             +CMEM="$V32/$n.cmem.txt" +NBLK="$nb" +STALL=30 +SEED=9
     fi
 done
+say "== dequant -> idwt97 (every component)"
+for n in $OKS; do
+    read -r NC OVF < <("$PY" -c "import json,sys; m=json.load(open(sys.argv[1])); \
+print(m['ncomp'], m['coef_ovf'])" "$V16/$n.meta.json")
+    for ((c = 0; c < NC; c++)); do
+        if [ "$OVF" = 0 ]; then
+            run_sim "dq16 $n c$c" "$SIM_DQ16" +QUANT="$V16/$n.quant.txt" +LAYOUT="$V16/$n.layout.txt" \
+                +CMEM="$V16/$n.cmem.txt" +IN="$V16/$n.c$c.idwt_in.txt" +EXP="$V16/$n.c$c.idwt_out.txt" \
+                +COMP=$c +STALL=20 +SEED=$((c + 7)) +PAD=3 +OBASE=1000
+        fi
+        if [ "$QUICK" = 0 ] || [ "$OVF" != 0 ]; then
+            run_sim "dq32 $n c$c" "$SIM_DQ32" +QUANT="$V32/$n.quant.txt" +LAYOUT="$V32/$n.layout.txt" \
+                +CMEM="$V32/$n.cmem.txt" +IN="$V32/$n.c$c.idwt_in.txt" +EXP="$V32/$n.c$c.idwt_out.txt" \
+                +COMP=$c +STALL=10 +SEED=$((c + 1))
+        fi
+    done
+done
+
+say "== pixel_out (every image)"
+for n in $OKS; do
+    run_sim "pix $n" "$SIM_PIX" +QUANT="$V16/$n.quant.txt" +VEC="$V16/$n" +STALL=20 +SEED=4
+done
+
+say "== front end error handling"
 for n in $ERRS; do
     run_sim "fe16 rejects $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +EXPECT_ERR=1
 done
