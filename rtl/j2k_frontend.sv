@@ -2,12 +2,12 @@
 
 // Decoder front end: codestream -> coefficient store.
 //
-//   codestream_parser -> tier2_packet_parser -> t1_core -> coef_writer -> Avalon-MM
+//   codestream_parser -> tier2_packet_parser -> t1_cluster (NT1 x t1_core)
+//                     -> coef_row_writer -> Avalon-MM
 //
-// One t1_core instance (functional v0). The review's 16-core cluster with a
-// dispatcher and reorder buffer replaces the single t1_core in a later stage;
-// tier2_packet_parser's command/byte interface and coef_writer's input stream
-// stay the same.
+// t1_cluster dispatches code-blocks to NT1 cores and merges their output one
+// code-block row per beat; coef_row_writer writes a row per cycle. The memory
+// image does not depend on NT1 (blocks may complete in any order).
 //
 // cfg_base / cfg_rwords (coefficient store layout) are written by the host,
 // same as tools/j2kref coef_layout. The coding parameters decoded from the
@@ -19,7 +19,8 @@ module j2k_frontend #(
     parameter integer AW       = 32,
     parameter integer MAGW     = 20,
     parameter integer MAXCB    = 64,
-    parameter integer MAX_DESC = 8192
+    parameter integer MAX_DESC = 8192,
+    parameter integer NT1      = 16     // Tier-1 cores (see rtl/README.md, Tier-1 throughput)
 ) (
     input  wire                     clk,
     input  wire                     rst,
@@ -113,28 +114,31 @@ module j2k_frontend #(
         .done(t2_done), .error(err_t2), .err_code(err_t2_code), .err_range(err_range)
     );
 
-    wire            q_valid, q_ready, q_neg, q_eol, q_last;
-    wire [MAGW-1:0] q_mag;
-    wire [4:0]      q_x, q_y;
-    wire [TAGW-1:0] q_tag;
+    wire              q_valid, q_ready, q_last;
+    wire [31:0]       q_neg;
+    wire [32*MAGW-1:0] q_mag;
+    wire [4:0]        q_y;
+    wire [5:0]        q_w;
+    wire [TAGW-1:0]   q_tag;
+    wire [NT1-1:0]    t1_core_busy;
 
-    t1_core #(.MAGW(MAGW), .TAGW(TAGW)) u_t1 (
+    t1_cluster #(.NCORE(NT1), .MAGW(MAGW), .TAGW(TAGW)) u_t1 (
         .clk(clk), .rst(rst),
         .cmd_valid(c_valid), .cmd_ready(c_ready), .cmd_w(c_w), .cmd_h(c_h),
         .cmd_orient(c_orient), .cmd_numbps(c_numbps), .cmd_npasses(c_npasses),
         .cmd_nbytes(c_nbytes), .cmd_tag({c_comp, c_bidx, c_cbx, c_cby}),
         .s_data(b_data), .s_valid(b_valid), .s_ready(b_ready),
         .out_valid(q_valid), .out_ready(q_ready), .out_neg(q_neg), .out_mag(q_mag),
-        .out_x(q_x), .out_y(q_y), .out_eol(q_eol), .out_last(q_last), .out_tag(q_tag),
-        .err_t1(err_t1), .err_clr(err_clr), .busy(t1_busy)
+        .out_y(q_y), .out_w(q_w), .out_last(q_last), .out_tag(q_tag),
+        .err_t1(err_t1), .err_clr(err_clr), .busy(t1_busy), .core_busy(t1_core_busy)
     );
 
-    coef_writer #(.COEF_W(COEF_W), .MAGW(MAGW), .AVW(AVW), .AW(AW),
-                  .NCOMP(NCOMP), .NBAND(19)) u_cw (
+    coef_row_writer #(.COEF_W(COEF_W), .MAGW(MAGW), .AVW(AVW), .AW(AW),
+                      .NCOMP(NCOMP), .NBAND(19)) u_cw (
         .clk(clk), .rst(rst),
         .cfg_base(cfg_base), .cfg_rwords(cfg_rwords),
         .in_valid(q_valid), .in_ready(q_ready), .in_neg(q_neg), .in_mag(q_mag),
-        .in_x(q_x), .in_y(q_y), .in_eol(q_eol), .in_last(q_last),
+        .in_y(q_y), .in_w(q_w), .in_last(q_last),
         .in_comp(q_tag[20:19]), .in_bidx(q_tag[18:14]),
         .in_cbx(q_tag[13:7]), .in_cby(q_tag[6:0]),
         .avm_address(avm_address), .avm_write(avm_write), .avm_writedata(avm_writedata),
@@ -143,7 +147,7 @@ module j2k_frontend #(
         .blk_done(blk_done), .err_ovf(err_ovf), .err_clr(err_clr)
     );
 
-    wire unused_ok = ps_done | (|c_res);
+    wire unused_ok = ps_done | (|c_res) | (|t1_core_busy);
 endmodule
 
 `default_nettype wire

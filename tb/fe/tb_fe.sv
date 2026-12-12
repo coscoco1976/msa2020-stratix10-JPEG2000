@@ -7,9 +7,12 @@
 // random waitrequest on the write master.
 //
 // plusargs: +J2K=<file> +LAYOUT=<layout.txt> +CMEM=<cmem.txt> +NBLK=<n>
-//           [+STALL=<percent>] [+SEED=<n>] [+EXPECT_ERR=1]
+//           [+STALL=<percent>] [+SEED=<n>] [+EXPECT_ERR=1] [+MAXCYC=<n>]
+// The PASS line reports the frame's cycle count and a PERF line gives the
+// Tier-2 finish cycle and the busy share of each Tier-1 core.
 module tb_fe;
     parameter integer COEF_W = 16;
+    parameter integer NT1 = 16;
     localparam integer NCOMP = 3;
     localparam integer AVW = 512;
     localparam integer AW = 32;
@@ -45,7 +48,7 @@ module tb_fe;
     wire [19*5-1:0] cfg_expn;
     wire [19*11-1:0] cfg_mant;
 
-    j2k_frontend #(.NCOMP(NCOMP), .COEF_W(COEF_W), .AVW(AVW), .AW(AW)) dut (
+    j2k_frontend #(.NCOMP(NCOMP), .COEF_W(COEF_W), .AVW(AVW), .AW(AW), .NT1(NT1)) dut (
         .clk(clk), .rst(rst),
         .s_data(s_data), .s_valid(s_valid), .s_ready(s_ready), .s_last(s_last),
         .cfg_base(cfg_base), .cfg_rwords(cfg_rwords),
@@ -66,6 +69,7 @@ module tb_fe;
     reg [7:0] cs [0:(1<<22)-1];
     integer   cs_len;
     integer   stall, seed, nblk, expect_err, dbg, any_end;
+    longint   maxcyc;
     string    f_j2k, f_layout, f_cmem;
 
     // memory model
@@ -113,6 +117,30 @@ module tb_fe;
             end
         end
     end
+
+    // throughput statistics
+    longint core_cyc [0:NT1-1];
+    longint t2_done_at;
+    integer ci2;
+    initial begin
+        for (ci2 = 0; ci2 < NT1; ci2 = ci2 + 1) core_cyc[ci2] = 0;
+        t2_done_at = -1;
+    end
+    always @(posedge clk) if (!rst) begin
+        for (int i = 0; i < NT1; i++) if (dut.t1_core_busy[i]) core_cyc[i] = core_cyc[i] + 1;
+        if (t2_done && t2_done_at < 0) t2_done_at = cycles;
+    end
+    task automatic report_perf();
+        longint mn, mx, sum;
+        mn = core_cyc[0]; mx = core_cyc[0]; sum = 0;
+        for (int i = 0; i < NT1; i++) begin
+            if (core_cyc[i] < mn) mn = core_cyc[i];
+            if (core_cyc[i] > mx) mx = core_cyc[i];
+            sum = sum + core_cyc[i];
+        end
+        $display("PERF nt1=%0d cycles=%0d t2_done=%0d core_busy_min=%0d avg=%0d max=%0d (%0d%% of frame)",
+                 NT1, cycles, t2_done_at, mn, sum / NT1, mx, (sum * 100) / (NT1 * longint'(cycles)));
+    endtask
 
     task automatic check_results();
         if (any_end != 0) begin
@@ -164,6 +192,7 @@ module tb_fe;
                 nbad = nbad + 1;
             end
             if (err_t1 || err_range) $display("note: err_t1=%0d err_range=%0d", err_t1, err_range);
+            report_perf();
             if (nbad == 0)
                 $display("PASS %0s: %0dx%0d ncomp=%0d nl=%0d %0s, %0d blocks, %0d words, ovf=%0d, %0d cycles",
                          f_j2k, cfg_width, cfg_height, cfg_ncomp, cfg_nl, cfg_rev ? "5/3" : "9/7",
@@ -183,6 +212,8 @@ module tb_fe;
         void'($value$plusargs("DBG=%d", dbg));
         any_end = 0;
         void'($value$plusargs("ANY_END=%d", any_end));
+        maxcyc = 50000000;
+        void'($value$plusargs("MAXCYC=%d", maxcyc));
         nwrites = 0; blocks = 0;
         void'($value$plusargs("STALL=%d", stall));
         void'($value$plusargs("SEED=%d", seed));
@@ -228,11 +259,14 @@ module tb_fe;
             if (err_parse || err_t2) break;
             if (t2_done && !t1_busy && (nblk < 0 || blocks >= nblk)) begin
                 idle = idle + 1;
-                if (idle > 200) break;
+                if (idle > 200) begin
+                    cycles = cycles - idle;   // frame time: until the front end went idle
+                    break;
+                end
             end else begin
                 idle = 0;
             end
-            if (cycles > 50000000) begin
+            if (cycles > maxcyc) begin
                 $display("FAIL timeout: blocks=%0d", blocks);
                 $finish;
             end

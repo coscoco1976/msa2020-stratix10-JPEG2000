@@ -15,7 +15,8 @@
 #        tb_t1   t1_core + mq_decoder, every code-block, with and without stalls
 #        tb_idwt idwt97 per component (5/3 and 9/7), random waitrequest/latency
 #        tb_fe   j2k_frontend (codestream_parser -> tier2_packet_parser ->
-#                t1_core -> coef_writer) on the whole .j2k, COEF_W 16 and 32
+#                t1_cluster -> coef_row_writer) on the whole .j2k, COEF_W 16
+#                and 32, with 1, 3 and 16 Tier-1 cores (same memory image)
 #        error streams must raise an error flag; a corrupted stream must not hang
 #
 # Needs: verilator >= 5.0, python3, opj_compress/opj_decompress (OpenJPEG 2.x).
@@ -92,14 +93,18 @@ lint() {
 }
 lint mq_decoder         "$RTL/mq_decoder.sv"
 lint t1_core            "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
+lint t1_cluster1        -GNCORE=1 --top-module t1_cluster "$RTL/t1_cluster.sv" "$RTL/t1_fifo.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
+lint t1_cluster16       -GNCORE=16 --top-module t1_cluster "$RTL/t1_cluster.sv" "$RTL/t1_fifo.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
 lint coef_writer16      "$RTL/coef_writer.sv"
 lint coef_writer32      -GCOEF_W=32 "$RTL/coef_writer.sv"
+lint coef_row_writer16  "$RTL/coef_row_writer.sv"
+lint coef_row_writer32  -GCOEF_W=32 "$RTL/coef_row_writer.sv"
 lint idwt97             "$RTL/idwt97.sv"
 lint codestream_parser  "$RTL/codestream_parser.sv"
 lint tier2_packet_parser "$RTL/tier2_packet_parser.sv"
 lint j2k_frontend       --top-module j2k_frontend "$RTL/j2k_frontend.sv" \
                         "$RTL/codestream_parser.sv" "$RTL/tier2_packet_parser.sv" \
-                        "$RTL/t1_core.sv" "$RTL/mq_decoder.sv" "$RTL/coef_writer.sv"
+                        "$RTL/t1_cluster.sv" "$RTL/t1_fifo.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv" "$RTL/coef_row_writer.sv"
 
 # ------------------------------------------------------------------ 2. streams
 say "== codestreams (OpenJPEG)"
@@ -153,14 +158,19 @@ build() {
 build t1   --top-module tb_t1 "$ROOT/tb/t1/tb_t1.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
 build idwt --top-module tb_idwt "$ROOT/tb/idwt/tb_idwt.sv" "$RTL/idwt97.sv"
 FE_SRC=("$ROOT/tb/fe/tb_fe.sv" "$RTL/j2k_frontend.sv" "$RTL/codestream_parser.sv"
-        "$RTL/tier2_packet_parser.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv" "$RTL/coef_writer.sv")
+        "$RTL/tier2_packet_parser.sv" "$RTL/t1_cluster.sv" "$RTL/t1_fifo.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
+        "$RTL/coef_row_writer.sv")
 build fe16 --top-module tb_fe "${FE_SRC[@]}"
 build fe32 --top-module tb_fe -GCOEF_W=32 "${FE_SRC[@]}"
+build fe16_1c --top-module tb_fe -GNT1=1 "${FE_SRC[@]}"
+build fe16_3c --top-module tb_fe -GNT1=3 "${FE_SRC[@]}"
 
 SIM_T1="$WORK/obj_t1/sim"
 SIM_IDWT="$WORK/obj_idwt/sim"
 SIM_FE16="$WORK/obj_fe16/sim"
 SIM_FE32="$WORK/obj_fe32/sim"
+SIM_FE16_1C="$WORK/obj_fe16_1c/sim"
+SIM_FE16_3C="$WORK/obj_fe16_3c/sim"
 
 say "== t1_core (every code-block)"
 for n in $OKS; do
@@ -189,6 +199,11 @@ for n in $OKS; do
         run_sim "fe32 $n" "$SIM_FE32" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V32/$n.layout.txt" \
             +CMEM="$V32/$n.cmem.txt" +NBLK="$nb" +STALL=30 +SEED=9
     fi
+    # the Tier-1 core count must not change the coefficient store
+    run_sim "fe16 1core $n" "$SIM_FE16_1C" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V16/$n.layout.txt" \
+        +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +STALL=0
+    [ "$QUICK" = 1 ] || run_sim "fe16 3core $n" "$SIM_FE16_3C" +J2K="$STREAMS/$n.j2k" \
+        +LAYOUT="$V16/$n.layout.txt" +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +STALL=25 +SEED=7
 done
 for n in $ERRS; do
     run_sim "fe16 rejects $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +EXPECT_ERR=1
