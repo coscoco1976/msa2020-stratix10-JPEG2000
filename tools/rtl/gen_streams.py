@@ -53,6 +53,13 @@ FULL = QUICK + [
     # DCI codestream features (reduced picture sizes, see the module docstring)
     ("dci2k_600x330", "600x330", "random",  3, "-cinema2K 24", "ok", 1),
     ("dci4k_520x300", "520x300", "texture", 3, "-cinema4K", "ok", 1),
+    # -cinema4K keeps OpenJPEG's default NL 5; -n 7 gives the NL 6 of a 4K
+    # frame, POC (r0..5 all components) then (r6 all components)
+    ("dci4k_nl6_600x330", "600x330", "random", 3, "-cinema4K -n 7", "ok", 1),
+    # precinct sizes the other way round (256 at resolution 0, 128 above)
+    ("prec_rev_cprl", "333x211", "texture", 3,
+     "-I -r 8 -n 6 -c [128,128],[128,128],[128,128],[128,128],[128,128],[256,256] -p CPRL -mct 1",
+     "ok", 1),
     ("prec_lrcp_53",  "300x200", "gradient", 3,
      "-n 4 -c [128,128],[128,128],[128,128],[64,64]", "ok", 0),
     ("prec_rpcl_rct", "300x200", "random",  3,

@@ -38,8 +38,14 @@ DCI settings checked here (from OpenJPEG 2.5 `-cinema2K` / `-cinema4K` output
 and Bilgin & Marcellin, ISCAS 2006): Rsiz 3/4, CPRL, one layer, 9/7, ICT,
 32×32 code-blocks, precincts 256×256 with 128×128 at resolution 0, NL 5 (2K)
 or 6 (4K), 3 tile-parts (2K) or 6 (4K), one POC in the main header for 4K.
-The regression runs reduced-size `-cinema2K`/`-cinema4K` streams through the
-RTL; full 2048×1080 and 4096×2160 cinema streams were decoded with the model
+`tools/j2kref/j2kref.py info <file.j2k>` prints the precinct size of every
+resolution and the POC entries (the regression writes it for all streams to
+`logs/stream_info.txt`). OpenJPEG's `-cinema4K` keeps NL 5 unless `-n 7` is
+given; with NL 6 its POC is (resolutions 0..5, all components) then
+(resolution 6, all components), i.e. the 2K part first. The regression runs
+reduced-size `-cinema2K`, `-cinema4K` (NL 5) and `-cinema4K -n 7` (NL 6)
+streams through the RTL, plus a stream with the precinct sizes the other way
+round (256×256 at resolution 0, 128×128 above); full 2048×1080 and 4096×2160 cinema streams were decoded with the model
 only (max ±1 against OpenJPEG).
 
 ## Not done yet (honest gaps)
@@ -68,7 +74,7 @@ only (max ±1 against OpenJPEG).
 ## Regression
 
 ```bash
-tools/rtl/regress.sh            # full: 29 streams, 354 checks, about 9 minutes with 3 jobs
+tools/rtl/regress.sh            # full: 31 streams, 386 checks, about 12 minutes with 3 jobs
 tools/rtl/regress.sh --quick    # 4 streams, 58 checks, a few minutes
 ```
 

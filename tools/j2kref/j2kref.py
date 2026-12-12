@@ -1097,6 +1097,26 @@ def cmd_vectors(args) -> int:
     return 0
 
 
+def cmd_info(args) -> int:
+    """Print the coding parameters that matter for the RTL profile."""
+    cs = Codestream(Path(args.j2k).read_bytes())
+    prog = ["LRCP", "RLCP", "RPCL", "PCRL", "CPRL"]
+    print(f"{Path(args.j2k).name}: {cs.width}x{cs.height}x{cs.ncomp} NL={cs.nl} "
+          f"{'5/3' if cs.transform == 1 else '9/7'} MCT={int(bool(cs.mct))} "
+          f"progression={prog[cs.progression]}")
+    for r in range(cs.nl + 1):
+        ppx, ppy, pw, ph = res_precincts(cs, r)
+        print(f"  resolution {r}: precinct {1 << ppx}x{1 << ppy} (PPx={ppx} PPy={ppy}), "
+              f"grid {pw}x{ph}")
+    if cs.poc:
+        for (rs, cs_, ly, re, ce, pr) in cs.poc:
+            print(f"  POC: resolutions {rs}..{re - 1}, components {cs_}..{ce - 1}, "
+                  f"layers <{ly}, {prog[pr]}")
+    else:
+        print("  POC: none")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1105,6 +1125,9 @@ def main() -> int:
     p.add_argument("gold")
     p.add_argument("--tol", type=int, default=0)
     p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("info", help="print precinct sizes, POC and progression")
+    p.add_argument("j2k")
+    p.set_defaults(fn=cmd_info)
     p = sub.add_parser("vectors", help="emit RTL test vectors")
     p.add_argument("j2k")
     p.add_argument("--outdir", required=True)

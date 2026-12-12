@@ -127,6 +127,7 @@ say "  $(wc -l <"$STREAMS/streams.txt") streams in $STREAMS"
 
 # ------------------------------------------------------------------ 3. model
 say "== reference model vs OpenJPEG"
+for n in $OKS; do "$PY" "$J2KREF" info "$STREAMS/$n.j2k"; done >"$LOG/stream_info.txt" 2>&1
 for n in $OKS; do
     tol=$(awk -v n="$n" '$1==n{print $3}' "$STREAMS/streams.txt")
     gold="$STREAMS/$n.ppm"; [ -f "$gold" ] || gold="$STREAMS/$n.pgm"
