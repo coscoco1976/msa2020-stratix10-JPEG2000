@@ -43,6 +43,7 @@ module j2k_frontend #(
     output wire [NCOMP-1:0]         cfg_signed,
     output wire [2:0]               cfg_nl,
     output wire                     cfg_rev,
+    output wire                     cfg_mct,
     output wire [2:0]               cfg_guard,
     output wire [19*5-1:0]          cfg_expn,
     output wire [19*11-1:0]         cfg_mant,
@@ -72,6 +73,9 @@ module j2k_frontend #(
     localparam integer TAGW = 21;   // {comp[1:0], bidx[4:0], cbx[6:0], cby[6:0]}
 
     wire [2:0] cfg_prog;
+    wire [7*8-1:0] cfg_pp;
+    wire [3:0] cfg_npoc;
+    wire [8*13-1:0] cfg_poc;
 
     wire [7:0] t_data;
     wire       t_valid, t_ready, t_eoc;
@@ -83,7 +87,8 @@ module j2k_frontend #(
         .cfg_valid(cfg_valid), .cfg_width(cfg_width), .cfg_height(cfg_height),
         .cfg_ncomp(cfg_ncomp), .cfg_prec(cfg_prec), .cfg_signed(cfg_signed),
         .cfg_nl(cfg_nl), .cfg_prog(cfg_prog), .cfg_guard(cfg_guard), .cfg_rev(cfg_rev),
-        .cfg_expn(cfg_expn), .cfg_mant(cfg_mant),
+        .cfg_expn(cfg_expn), .cfg_mant(cfg_mant), .cfg_mct(cfg_mct),
+        .cfg_pp(cfg_pp), .cfg_npoc(cfg_npoc), .cfg_poc(cfg_poc),
         .tile_data(t_data), .tile_valid(t_valid), .tile_ready(t_ready), .tile_eoc(t_eoc),
         .done(ps_done), .error(err_parse), .err_code(err_parse_code)
     );
@@ -102,8 +107,9 @@ module j2k_frontend #(
     tier2_packet_parser #(.MAXCB(MAXCB), .MAX_DESC(MAX_DESC)) u_t2 (
         .clk(clk), .rst(rst),
         .cfg_valid(cfg_valid), .cfg_width(cfg_width), .cfg_height(cfg_height),
-        .cfg_ncomp(cfg_ncomp), .cfg_nl(cfg_nl), .cfg_prog(cfg_prog),
+        .cfg_ncomp(cfg_ncomp), .cfg_nl(cfg_nl),
         .cfg_guard(cfg_guard), .cfg_expn(cfg_expn),
+        .cfg_pp(cfg_pp), .cfg_npoc(cfg_npoc), .cfg_poc(cfg_poc),
         .t_data(t_data), .t_valid(t_valid), .t_ready(t_ready), .t_eoc(t_eoc),
         .cmd_valid(c_valid), .cmd_ready(c_ready), .cmd_w(c_w), .cmd_h(c_h),
         .cmd_orient(c_orient), .cmd_numbps(c_numbps), .cmd_npasses(c_npasses),
@@ -143,7 +149,7 @@ module j2k_frontend #(
         .blk_done(blk_done), .err_ovf(err_ovf), .err_clr(err_clr)
     );
 
-    wire unused_ok = ps_done | (|c_res);
+    wire unused_ok = ps_done | (|c_res) | (|cfg_prog);
 endmodule
 
 `default_nettype wire

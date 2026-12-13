@@ -8,7 +8,12 @@ the supported profile, the RTL must raise an error flag and stop).
 
 The images reuse tools/make_vectors.py patterns (12-bit unsigned). Options
 cover both wavelets, NL 0..5, all five progression orders, odd sizes, one and
-three components, several tile-parts and blocks that are not included.
+three components, several tile-parts and blocks that are not included, and
+the DCI codestream features: OpenJPEG's -cinema2K / -cinema4K profiles
+(128/256 precincts, CPRL, ICT, one tile-part per component, TLM, and for 4K a
+main-header POC) at reduced picture sizes, other precinct sizes in every
+progression order, RCT, and a POC in the first tile-part header.
+MCT is off (-mct 0) unless the options name -mct or a cinema profile.
 """
 from __future__ import annotations
 
@@ -27,7 +32,9 @@ QUICK = [
     ("grad64_53",    "64x64",   "gradient", 3, "-n 6", "ok", 0),
     ("tex100x75_97", "100x75",  "texture",  3, "-I -r 4 -n 6", "ok", 1),
     ("rnd64_53_cprl", "64x64",  "random",   3, "-n 6 -p CPRL", "ok", 0),
+    ("dci2k_256x136", "256x136", "texture", 3, "-cinema2K 24", "ok", 1),
 ]
+P256 = ",".join(["[256,256]"] * 5 + ["[128,128]"])
 FULL = QUICK + [
     ("ext33x47_53_rpcl", "33x47", "extremes", 3, "-n 5 -p RPCL", "ok", 0),
     ("lines96x40_97_rlcp", "96x40", "lines",  3, "-I -r 10 -n 3 -p RLCP", "ok", 1),
@@ -43,6 +50,28 @@ FULL = QUICK + [
     ("err_sop",      "64x64",   "gradient", 3, "-n 6 -SOP", "err", 0),
     ("err_layers",   "64x64",   "gradient", 3, "-I -r 20,10,4 -n 6", "err", 0),
     ("err_precinct", "128x128", "gradient", 3, "-n 6 -c [64,64]", "err", 0),
+    # DCI codestream features (reduced picture sizes, see the module docstring)
+    ("dci2k_600x330", "600x330", "random",  3, "-cinema2K 24", "ok", 1),
+    ("dci4k_520x300", "520x300", "texture", 3, "-cinema4K", "ok", 1),
+    # -cinema4K keeps OpenJPEG's default NL 5; -n 7 gives the NL 6 of a 4K
+    # frame, POC (r0..5 all components) then (r6 all components)
+    ("dci4k_nl6_600x330", "600x330", "random", 3, "-cinema4K -n 7", "ok", 1),
+    # precinct sizes the other way round (256 at resolution 0, 128 above)
+    ("prec_rev_cprl", "333x211", "texture", 3,
+     "-I -r 8 -n 6 -c [128,128],[128,128],[128,128],[128,128],[128,128],[256,256] -p CPRL -mct 1",
+     "ok", 1),
+    ("prec_lrcp_53",  "300x200", "gradient", 3,
+     "-n 4 -c [128,128],[128,128],[128,128],[64,64]", "ok", 0),
+    ("prec_rpcl_rct", "300x200", "random",  3,
+     "-n 4 -c [128,128],[256,64],[256,128],[64,64] -p RPCL -mct 1", "ok", 0),
+    ("prec_pcrl_97",  "300x200", "texture", 3,
+     "-I -r 8 -n 4 -c [128,128],[64,256],[64,128],[64,64] -p PCRL", "ok", 1),
+    ("prec_rlcp_ict", "257x129", "lines",   3, "-I -r 6 -n 3 -c [128,128] -p RLCP -mct 1", "ok", 1),
+    ("prec_cprl_odd", "333x211", "random",  3, f"-I -r 8 -n 5 -c {P256} -p CPRL -mct 1", "ok", 1),
+    ("poc_tp_53",     "300x200", "extremes", 3,
+     "-n 4 -POC T1=0,0,1,4,2,LRCP/T1=0,2,1,4,3,PCRL", "ok", 0),
+    ("err_prec32",    "128x128", "gradient", 3, "-n 3 -c [32,32]", "err", 0),
+    ("err_poc_ovl",   "128x128", "gradient", 3, "-n 3 -POC T1=0,0,1,3,3,LRCP/T1=2,0,1,4,3,CPRL", "err", 0),
 ]
 
 
@@ -77,7 +106,8 @@ def main() -> int:
         else:
             write_pgm(src, w, h, planes[0])
         j2k = args.out / f"{name}.j2k"
-        run(["opj_compress", "-i", str(src), "-o", str(j2k), "-b", "32,32", "-mct", "0",
+        mct = [] if ("-mct" in opts or "-cinema" in opts) else ["-mct", "0"]
+        run(["opj_compress", "-i", str(src), "-o", str(j2k), "-b", "32,32", *mct,
              *opts.split()])
         if kind == "ok":
             run(["opj_decompress", "-i", str(j2k), "-o", str(args.out / f"{name}.{ext}")])

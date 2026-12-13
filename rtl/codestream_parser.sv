@@ -11,13 +11,25 @@
 // Supported profile (anything else fails closed with err_code, review v1.0 4.2):
 //   SIZ   one tile covering the image, all offsets 0, 1..NCOMP components,
 //         no subsampling, precision 1..16 bits, width/height <= MAXDIM
-//   COD   1 quality layer, no MCT, NL <= 6, 32x32 code-blocks, code-block
-//         style 0, default precincts (none, or every PPx/PPy = 15),
-//         no SOP/EPH, progression 0..4
+//   COD   1 quality layer, MCT 0 or 1 (1 needs three components), NL <= 6,
+//         32x32 code-blocks, code-block style 0, no SOP/EPH, progression 0..4,
+//         precincts default or given per resolution with PPx/PPy >= 5 at
+//         r = 0 and >= 6 above (a precinct holds whole 32x32 code-blocks in
+//         every subband; DCI uses 7 at r = 0 and 8 above)
 //   QCD   no quantization (0), scalar derived (1) or scalar expounded (2)
+//   POC   one segment, in the main header or the first tile-part header, at
+//         most NPOC entries whose resolution/component ranges cover every
+//         (r, c) pair exactly once (DCI 4K: two CPRL entries)
 //   SOT   tile 0 only, Psot != 0; several tile-parts are concatenated
 //   skipped: COM, TLM, PLM, CRG, CAP, CPF (main header); COM, PLT (tile-part)
-//   rejected: COC, QCC, RGN, POC, PPM, PPT, tile-part COD/QCD, unknown markers
+//   rejected: COC, QCC, RGN, PPM, PPT, tile-part COD/QCD, unknown markers
+//
+// Progression list for tier2_packet_parser: cfg_poc holds cfg_npoc entries
+// {prog[2:0], ce[1:0], cs[1:0], re[2:0], rs[2:0]} (values clamped: rs, re to
+// 7, cs, ce to 3; an entry with LYEpoc = 0 is made empty). Without POC it is
+// the one COD progression over all resolutions and components. The
+// parameters (cfg_valid) are checked and published at the first SOD, after
+// the first tile-part header, which may still carry the POC.
 //
 // Subband exponents/mantissas are given per subband index b (0 = LL, then
 // 3*(r-1)+orient for resolution r = 1..NL, orient 1 HL, 2 LH, 3 HH). For the
@@ -26,10 +38,13 @@
 // err_code: 1 no SOC, 2 marker expected, 3 bad segment length, 4 unsupported
 // main-header marker, 5 SIZ outside profile, 6 COD outside profile, 7 bad QCD,
 // 8 SOT before SIZ/COD/QCD, 9 bad SOT/Psot, 10 stream ended before EOC,
-// 11 unsupported tile-part header marker, 12 EOC before any tile data.
+// 11 unsupported tile-part header marker, 12 EOC before any tile data,
+// 13 POC outside profile (length, more than NPOC entries, bad order, overlap
+// or (r, c) pairs not covered, second POC or POC after tile data).
 module codestream_parser #(
     parameter integer NCOMP  = 3,
-    parameter integer MAXDIM = 8192
+    parameter integer MAXDIM = 8192,
+    parameter integer NPOC   = 8
 ) (
     input  wire                 clk,
     input  wire                 rst,
@@ -49,6 +64,10 @@ module codestream_parser #(
     output reg  [2:0]           cfg_prog,
     output reg  [2:0]           cfg_guard,
     output reg                  cfg_rev,       // 1 = 5/3 reversible, 0 = 9/7
+    output reg                  cfg_mct,       // 1 = inverse ICT (9/7) / RCT (5/3)
+    output wire [7*8-1:0]       cfg_pp,        // {PPy, PPx} per resolution
+    output reg  [3:0]           cfg_npoc,
+    output wire [NPOC*13-1:0]   cfg_poc,
     output wire [19*5-1:0]      cfg_expn,
     output wire [19*11-1:0]     cfg_mant,
 
@@ -75,6 +94,7 @@ module codestream_parser #(
     localparam [3:0] S_TILE  = 4'd9;
     localparam [3:0] S_DONE  = 4'd10;
     localparam [3:0] S_ERR   = 4'd11;
+    localparam [3:0] S_POCK  = 4'd12;
 
     // segment kinds
     localparam [2:0] K_SKIP = 3'd0;
@@ -82,6 +102,7 @@ module codestream_parser #(
     localparam [2:0] K_COD  = 3'd2;
     localparam [2:0] K_QCD  = 3'd3;
     localparam [2:0] K_SOT  = 3'd4;
+    localparam [2:0] K_POC  = 3'd5;
 
     reg [3:0]  state;
     reg [2:0]  kind;
@@ -109,7 +130,22 @@ module codestream_parser #(
     reg        sgn_a  [0:NCOMP-1];
     reg [4:0]  expn_a [0:18];
     reg [10:0] mant_a [0:18];
+    reg [7:0]  pp_a   [0:6];
 
+    // POC
+    reg        have_poc;
+    reg [3:0]  npoc_raw;      // entries read
+    reg [2:0]  pj;            // byte within entry
+    reg [2:0]  po_rs [0:NPOC-1];
+    reg [2:0]  po_re [0:NPOC-1];
+    reg [1:0]  po_cs [0:NPOC-1];
+    reg [1:0]  po_ce [0:NPOC-1];
+    reg [2:0]  po_pr [0:NPOC-1];
+    reg        po_ly [0:NPOC-1];   // LYEpoc != 0
+    reg [3:0]  pk;            // coverage check index
+    reg [27:0] cov;           // covered (r, c) pairs, bit 4*r + c
+    reg [3:0]  after_cfg;     // state after the parameter check (at SOD)
+    reg [31:0] after_rem;
     genvar g;
     generate
         for (g = 0; g < NCOMP; g = g + 1) begin : g_comp
@@ -120,6 +156,15 @@ module codestream_parser #(
             assign cfg_expn[g*5 +: 5]   = expn_a[g];
             assign cfg_mant[g*11 +: 11] = mant_a[g];
         end
+        for (g = 0; g < 7; g = g + 1) begin : g_pp
+            assign cfg_pp[g*8 +: 8] = pp_a[g];
+        end
+        for (g = 0; g < NPOC; g = g + 1) begin : g_poc
+            // entry 0 without POC: the COD progression over everything
+            assign cfg_poc[g*13 +: 13] = (!have_poc && g == 0) ?
+                {cfg_prog, 2'd3, 2'd0, 3'd7, 3'd0} :
+                {po_pr[g], po_ce[g], po_cs[g], po_ly[g] ? po_re[g] : 3'd0, po_rs[g]};
+        end
     endgenerate
 
     wire        acc = s_valid && s_ready;
@@ -128,6 +173,30 @@ module codestream_parser #(
     wire [6:0]  nbands = {4'd0, cfg_nl} * 7'd3 + 7'd1;
     wire [4:0]  rm1 = {2'd0, cr} - 5'd1;
 
+    // (r, c) pairs of POC entry pk, clamped to NL + 1 and the component count
+    reg [27:0] pmask;
+    integer    pr_i, pc_i;
+    always @* begin
+        pmask = 28'd0;
+        for (pr_i = 0; pr_i < 7; pr_i = pr_i + 1)
+            for (pc_i = 0; pc_i < 4; pc_i = pc_i + 1)
+                if (po_ly[pk[$clog2(NPOC)-1:0]] &&
+                    pr_i >= {29'd0, po_rs[pk[$clog2(NPOC)-1:0]]} &&
+                    pr_i <  {29'd0, po_re[pk[$clog2(NPOC)-1:0]]} &&
+                    pr_i <= {29'd0, cfg_nl} &&
+                    pc_i >= {30'd0, po_cs[pk[$clog2(NPOC)-1:0]]} &&
+                    pc_i <  {30'd0, po_ce[pk[$clog2(NPOC)-1:0]]} &&
+                    pc_i <  {30'd0, cfg_ncomp})
+                    pmask[pr_i*4 + pc_i] = 1'b1;
+    end
+    reg [27:0] full_mask;
+    always @* begin
+        full_mask = 28'd0;
+        for (pr_i = 0; pr_i < 7; pr_i = pr_i + 1)
+            for (pc_i = 0; pc_i < 4; pc_i = pc_i + 1)
+                if (pr_i <= {29'd0, cfg_nl} && pc_i < {30'd0, cfg_ncomp})
+                    full_mask[pr_i*4 + pc_i] = 1'b1;
+    end
     assign s_ready = (state == S_SOC0) || (state == S_SOC1) || (state == S_MFF) ||
                      (state == S_MCODE) || (state == S_LENH) || (state == S_LENL) ||
                      (state == S_SEG) || (state == S_DONE) ||
@@ -170,6 +239,15 @@ module codestream_parser #(
             cfg_prog   <= 3'd0;
             cfg_guard  <= 3'd0;
             cfg_rev    <= 1'b0;
+            cfg_mct    <= 1'b0;
+            cfg_npoc   <= 4'd1;
+            have_poc   <= 1'b0;
+            npoc_raw   <= 4'd0;
+            pj         <= 3'd0;
+            pk         <= 4'd0;
+            cov        <= 28'd0;
+            after_cfg  <= S_MFF;
+            after_rem  <= 32'd0;
             tile_data  <= 8'd0;
             tile_valid <= 1'b0;
             tile_eoc   <= 1'b0;
@@ -183,6 +261,12 @@ module codestream_parser #(
             for (i = 0; i < 19; i = i + 1) begin
                 expn_a[i] <= 5'd0;
                 mant_a[i] <= 11'd0;
+            end
+            for (i = 0; i < 7; i = i + 1)
+                pp_a[i] <= 8'hFF;
+            for (i = 0; i < NPOC; i = i + 1) begin
+                po_rs[i] <= 3'd0; po_re[i] <= 3'd0; po_cs[i] <= 2'd0;
+                po_ce[i] <= 2'd0; po_pr[i] <= 3'd0; po_ly[i] <= 1'b0;
             end
         end else begin
             bad = 1'b0;
@@ -216,12 +300,27 @@ module codestream_parser #(
                         if (psot < tp_cnt + 32'd1) begin
                             bad = 1'b1;
                             err_code <= 8'd9;
-                        end else if (psot == tp_cnt + 32'd1) begin
-                            state <= S_MFF;      // empty tile-part
                         end else begin
-                            remain    <= psot - tp_cnt - 32'd1;
-                            seen_tile <= 1'b1;
-                            state     <= S_TILE;
+                            if (psot == tp_cnt + 32'd1) begin
+                                after_cfg <= S_MFF;      // empty tile-part
+                            end else begin
+                                after_cfg <= S_TILE;
+                                after_rem <= psot - tp_cnt - 32'd1;
+                                seen_tile <= 1'b1;
+                            end
+                            // check and publish the parameters at the first SOD
+                            state <= cfg_valid ? S_CFG : S_POCK;
+                            cb    <= 5'd0;
+                            cr    <= 3'd0;
+                            pk    <= 4'd0;
+                            cov   <= 28'd0;
+                        end
+                    end
+                    8'h5F: begin    // POC, first tile-part header only
+                        kind <= K_POC;
+                        if (have_poc || cfg_valid) begin
+                            bad = 1'b1;
+                            err_code <= 8'd13;
                         end
                     end
                     8'h64, 8'h58: ;                 // COM, PLT: skip
@@ -232,21 +331,16 @@ module codestream_parser #(
                     8'h51: begin kind <= K_SIZ; bad = have_siz || cfg_valid; end
                     8'h52: begin kind <= K_COD; bad = have_cod || cfg_valid; end
                     8'h5C: begin kind <= K_QCD; bad = have_qcd || cfg_valid; end
+                    8'h5F: begin kind <= K_POC; bad = have_poc; end
                     // COM, TLM, PLM, CRG, CAP, CPF: skipped in the main header only
                     8'h64, 8'h55, 8'h57, 8'h63, 8'h50, 8'h59: bad = cfg_valid;
                     8'h90: begin
                         kind   <= K_SOT;
                         cnt_on <= 1'b1;
                         tp_cnt <= 32'd2;
-                        if (!cfg_valid) begin
-                            if (!(have_siz && have_cod && have_qcd)) begin
-                                bad = 1'b1;
-                                err_code <= 8'd8;
-                            end else begin
-                                state <= S_CFG;
-                                cb    <= 5'd0;
-                                cr    <= 3'd0;
-                            end
+                        if (!cfg_valid && !(have_siz && have_cod && have_qcd)) begin
+                            bad = 1'b1;
+                            err_code <= 8'd8;
                         end
                     end
                     8'hD9: begin
@@ -265,7 +359,31 @@ module codestream_parser #(
                         err_code <= 8'd4;
                 end
             end
-            S_CFG: begin
+            S_POCK: begin
+                // POC: entries must cover every (r, c) pair exactly once
+                if (!have_poc || pk == npoc_raw) begin
+                    if (have_poc && cov != full_mask) begin
+                        bad = 1'b1;
+                        err_code <= 8'd13;
+                    end else if (cfg_mct && cfg_ncomp != 2'd3) begin
+                        bad = 1'b1;
+                        err_code <= 8'd6;
+                    end else begin
+                        state <= S_CFG;
+                    end
+                end else begin
+                    if ((pmask & cov) != 28'd0) begin
+                        bad = 1'b1;
+                        err_code <= 8'd13;
+                    end
+                    cov <= cov | pmask;
+                    pk  <= pk + 4'd1;
+                end
+            end
+            S_CFG: if (cfg_valid) begin
+                state  <= after_cfg;
+                remain <= after_rem;
+            end else begin
                 // validate QCD against COD, then expand the derived style
                 if (cb == 5'd0) begin
                     if (qstyle == 5'd1 ? (qcnt != 5'd1) : ({2'd0, qcnt} != nbands))
@@ -287,7 +405,9 @@ module codestream_parser #(
                     err_code <= 8'd7;
                 end else if (cb == 5'd18) begin
                     cfg_valid <= 1'b1;
-                    state     <= S_LENH;
+                    cfg_npoc  <= have_poc ? npoc_raw : 4'd1;
+                    state     <= after_cfg;
+                    remain    <= after_rem;
                 end
             end
             S_LENH: if (acc) begin
@@ -304,6 +424,7 @@ module codestream_parser #(
                     ci    <= 5'd0;
                     cj    <= 2'd0;
                     if (kind == K_QCD) qcnt <= 5'd0;
+                    if (kind == K_POC) begin npoc_raw <= 4'd0; pj <= 3'd0; end
                     state <= (seglen == 16'd2) ? S_SEGE : S_SEG;
                 end
             end
@@ -355,6 +476,8 @@ module codestream_parser #(
                     16'd0: begin
                         scod_prec <= s_data[0];
                         bad = (s_data[7:1] != 7'd0);        // SOP/EPH/other
+                        for (i = 0; i < 7; i = i + 1)
+                            pp_a[i] <= 8'hFF;                // default precincts
                     end
                     16'd1: begin
                         bad = (s_data > 8'd4);
@@ -362,7 +485,10 @@ module codestream_parser #(
                     end
                     16'd2: ;                                // layers, high byte
                     16'd3: bad = (w32[15:0] != 16'd1);      // quality layers
-                    16'd4: bad = (s_data != 8'd0);          // MCT
+                    16'd4: begin                            // MCT
+                        bad = (s_data > 8'd1);
+                        cfg_mct <= s_data[0];
+                    end
                     16'd5: begin
                         bad = (s_data > 8'd6);
                         cfg_nl <= s_data[2:0];
@@ -373,7 +499,16 @@ module codestream_parser #(
                         bad = (s_data > 8'd1);
                         cfg_rev <= s_data[0];
                     end
-                    default: bad = (s_data != 8'hFF);       // precinct 2^15 x 2^15
+                    default: begin                          // precinct size, r = idx-10
+                        if (idx - 16'd10 > {13'd0, cfg_nl}) begin
+                            bad = 1'b1;
+                        end else begin
+                            // whole 32x32 code-blocks: PP >= 5 at r = 0, >= 6 above
+                            bad = (s_data[3:0] < ((idx == 16'd10) ? 4'd5 : 4'd6)) ||
+                                  (s_data[7:4] < ((idx == 16'd10) ? 4'd5 : 4'd6));
+                            pp_a[idx[2:0] - 3'd2] <= s_data;
+                        end
+                    end
                     endcase
                     if (bad) err_code <= 8'd6;
                 end
@@ -400,6 +535,33 @@ module codestream_parser #(
                         end
                     end
                     if (bad) err_code <= 8'd7;
+                end
+                K_POC: begin
+                    // entry: RSpoc CSpoc LYEpoc(2) REpoc CEpoc Ppoc (Csiz < 257)
+                    if (npoc_raw == 4'(NPOC)) begin
+                        bad = 1'b1;
+                    end else begin
+                        case (pj)
+                        3'd0: po_rs[npoc_raw[$clog2(NPOC)-1:0]] <= (s_data > 8'd7) ? 3'd7 : s_data[2:0];
+                        3'd1: po_cs[npoc_raw[$clog2(NPOC)-1:0]] <= (s_data > 8'd3) ? 2'd3 : s_data[1:0];
+                        3'd3: po_ly[npoc_raw[$clog2(NPOC)-1:0]] <= (w32[15:0] != 16'd0);
+                        3'd4: po_re[npoc_raw[$clog2(NPOC)-1:0]] <= (s_data > 8'd7) ? 3'd7 : s_data[2:0];
+                        3'd5: po_ce[npoc_raw[$clog2(NPOC)-1:0]] <=
+                                  (s_data == 8'd0 || s_data > 8'd3) ? 2'd3 : s_data[1:0];
+                        3'd6: begin
+                            bad = (s_data > 8'd4);
+                            po_pr[npoc_raw[$clog2(NPOC)-1:0]] <= s_data[2:0];
+                        end
+                        default: ;
+                        endcase
+                        if (pj == 3'd6) begin
+                            pj       <= 3'd0;
+                            npoc_raw <= npoc_raw + 4'd1;
+                        end else begin
+                            pj <= pj + 3'd1;
+                        end
+                    end
+                    if (bad) err_code <= 8'd13;
                 end
                 K_SOT: begin
                     case (idx)
@@ -432,6 +594,12 @@ module codestream_parser #(
                     have_qcd <= 1'b1;
                     bad = (pay == 16'd0) || (qstyle != 5'd0 && pay[0] == 1'b0);
                     if (bad) err_code <= 8'd7;
+                end
+                K_POC: begin
+                    have_poc <= 1'b1;
+                    // whole entries (Csiz < 257, 7 bytes each), at least one
+                    bad = (pj != 3'd0) || (npoc_raw == 4'd0);
+                    if (bad) err_code <= 8'd13;
                 end
                 K_SOT: begin
                     in_tph <= 1'b1;

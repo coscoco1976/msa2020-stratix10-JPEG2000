@@ -11,8 +11,15 @@ throughput or timing closure yet.**
 
 The project target is one 2K DCI picture essence frame with three unsigned
 12-bit XYZ components, one full-image tile, irreversible 9/7 transform,
-32×32 code-blocks, LRCP progression, one quality layer, and no component
-transform or ROI. Use the current DCI Digital Cinema System Specification and
+32×32 code-blocks, one quality layer and no ROI. The DCI codestream profile
+itself (checked against OpenJPEG `-cinema2K`/`-cinema4K` output and Bilgin &
+Marcellin, ISCAS 2006; still to be confirmed against the normative documents)
+uses CPRL progression, the irreversible component transform (ICT),
+precincts of 256×256 with 128×128 at the lowest resolution, NL ≤ 5 (2K) or
+≤ 6 (4K), one tile-part per component for 2K and, for 4K, one POC marker in
+the main header. `tools/make_vectors.py` below still writes LRCP streams
+without MCT; the RTL regression (`tools/rtl/gen_streams.py`) adds reduced-size
+cinema streams. Use the current DCI Digital Cinema System Specification and
 applicable SMPTE/ISO documents as the source of truth. A `.j2k` raw codestream is
 not a complete DCP/MXF package.
 
