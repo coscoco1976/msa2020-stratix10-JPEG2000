@@ -81,6 +81,28 @@ before the bodies).
 Before the multi-core change one core with one coefficient per output cycle
 took 68.8 M cycles on perf4k_60 (26.6 M of them in the output alone).
 
+## Roadmap
+
+1. DCI 1.4.5 (current target): 4K24, 2K24, 2K48 at the largest allowed
+   frame, 12 Tier-1 cores.
+2. 4K HFR (4K48 and 4K60, up to 500 Mbit/s): not a DCI 1.4.5 requirement;
+   planned as a later build of the same RTL. From the sweep above, what it
+   needs:
+   - Tier-1: `NT1 = 24`. 4K60 at 500 Mbit/s takes 3.45 M cycles (31 % of the
+     5.0 M budget left at 300 MHz); 4K48 at 1.30 MB takes 3.95 M (37 % of
+     6.25 M).
+   - Tier-2: the bit-serial packet header parse takes about 3.1 M cycles on
+     the 4K60 500 Mbit/s stream, above the 3.33 M budget at a 200 MHz entropy
+     clock once Tier-1 overlaps it; a faster header parser (several bits per
+     cycle, or one parser per component) is needed before the entropy part
+     can run at 200 MHz for HFR.
+   - IDWT: the 4-samples-per-cycle option (evaluated separately, kept as a
+     parameter) becomes necessary.
+   - DDR: coefficient and pixel traffic scale with frame rate, about 2.5x the
+     4K24 case at 60 fps; to be checked against the two 64-bit DDR4-2400
+     channels.
+   - Timing and resources at 24 cores need their own Quartus run.
+
 ## Regression
 
 ```bash
