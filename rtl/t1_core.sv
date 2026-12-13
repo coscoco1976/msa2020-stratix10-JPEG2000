@@ -17,9 +17,17 @@
 // set err_t1 (sticky until err_clr) and the block is output as zeros. The
 // segment bytes are always consumed so the upstream stream stays aligned.
 //
-// This is a functional (v0) implementation: one scan position per cycle and
-// two or more cycles per MQ decision. The cycle budget in the review needs the
-// 16-core cluster and the stripe-cache micro-architecture; see rtl/README.md.
+// Output: one code-block row per beat (32 lanes, sign + magnitude; lanes at
+// or beyond the block width are zero), so a 32x32 block leaves in 32 cycles.
+//
+// Throughput (v1): a stripe column with no coefficient to code in the current
+// pass is skipped in one cycle (the membership of its 4 rows is evaluated
+// together); otherwise one scan position per cycle and two or more cycles per
+// MQ decision. Several cores run in parallel in t1_cluster.sv.
+//
+// Magnitudes live in 32 banks (one per column, 32 x MAGW each, one write and
+// one asynchronous read port: one MLAB per bank on Stratix 10). The scan reads
+// bank x at row y; the output reads row y of all banks.
 module t1_core #(
     parameter integer MAGW      = 20,
     parameter integer TAGW      = 32,
@@ -42,15 +50,14 @@ module t1_core #(
     input  wire            s_valid,
     output wire            s_ready,
 
-    output reg             out_valid,
-    input  wire            out_ready,
-    output reg             out_neg,
-    output reg [MAGW-1:0]  out_mag,
-    output reg [4:0]       out_x,
-    output reg [4:0]       out_y,
-    output reg             out_eol,      // last coefficient of a row
-    output reg             out_last,     // last coefficient of the block
-    output reg [TAGW-1:0]  out_tag,
+    output reg               out_valid,
+    input  wire              out_ready,
+    output reg  [31:0]       out_neg,      // per lane (x), 1 = negative
+    output reg  [32*MAGW-1:0] out_mag,     // lane x at [x*MAGW +: MAGW]
+    output reg  [4:0]        out_y,        // row within the block
+    output reg  [5:0]        out_w,        // block width (lanes in use)
+    output reg               out_last,     // last row of the block
+    output reg  [TAGW-1:0]   out_tag,
 
     output reg             err_t1,
     input  wire            err_clr,
@@ -97,9 +104,8 @@ module t1_core #(
     reg        from_spp;
 
     reg [1023:0] sig, neg, vis, refd;
-    reg [MAGW-1:0] mag [0:1023];
 
-    reg [4:0]  ox, oy;
+    reg [4:0]  oy;
     reg        o_done;
 
     // ------------------------------------------------------------------
@@ -153,6 +159,25 @@ module t1_core #(
     wire [1:0] nv = {1'b0, s_u} + {1'b0, s_d};
     wire [2:0] nd = {2'd0, s_ul} + {2'd0, s_ur} + {2'd0, s_dl} + {2'd0, s_dr};
     wire nbr_any = s_l | s_r | s_u | s_d | s_ul | s_ur | s_dl | s_dr;
+
+    // ------------------------------------------------------------------
+    // Magnitude banks
+    // ------------------------------------------------------------------
+    wire [4:0]      mag_raddr = (state == S_OUT) ? oy : cyy;
+    wire [MAGW-1:0] mag_rd [0:31];
+    wire [MAGW-1:0] mag_c = mag_rd[cx_x];
+    reg             mag_we;
+    reg  [MAGW-1:0] mag_wd;
+
+    genvar gb;
+    generate
+        for (gb = 0; gb < 32; gb = gb + 1) begin : g_mag
+            reg [MAGW-1:0] m [0:31];
+            always @(posedge clk)
+                if (mag_we && cx_x == gb[4:0]) m[cyy] <= mag_wd;
+            assign mag_rd[gb] = m[mag_raddr];
+        end
+    endgenerate
 
     wire sig_c = sig[ci];
     wire vis_c = vis[ci];
@@ -228,6 +253,39 @@ module t1_core #(
         end
     end
 
+    // Membership of the 4 rows of the current stripe column in the current
+    // pass (same conditions as the per-position tests in S_SCAN). Rows at or
+    // after kk with no member are skipped in one cycle.
+    reg [3:0] memb;
+    integer mr, mdx, mdy, mxx, myy;
+    reg     m_sig, m_vis, m_nbr;
+    always @(*) begin
+        for (mr = 0; mr < 4; mr = mr + 1) begin
+            myy = {26'd0, y0} + mr;
+            m_sig = 1'b0; m_vis = 1'b0; m_nbr = 1'b0;
+            if (myy < {26'd0, bh}) begin
+                m_sig = sig[myy * 32 + {27'd0, cx_x}];
+                m_vis = vis[myy * 32 + {27'd0, cx_x}];
+                for (mdy = -1; mdy <= 1; mdy = mdy + 1)
+                    for (mdx = -1; mdx <= 1; mdx = mdx + 1) begin
+                        mxx = {27'd0, cx_x} + mdx;
+                        if ((mdx != 0 || mdy != 0) && myy + mdy >= 0 && myy + mdy < {26'd0, bh} &&
+                            mxx >= 0 && mxx < {26'd0, bw})
+                            if (sig[(myy + mdy) * 32 + mxx]) m_nbr = 1'b1;
+                    end
+                case (ptype)
+                    P_SPP:   memb[mr] = !m_sig && m_nbr;
+                    P_MRP:   memb[mr] = m_sig && !m_vis;
+                    default: memb[mr] = !m_sig && !m_vis;
+                endcase
+            end else begin
+                memb[mr] = 1'b0;
+            end
+        end
+    end
+    wire [3:0] memb_gt = memb & (4'hE << kk);     // rows after kk
+    wire [1:0] next_memb = memb_gt[0] ? 2'd0 : memb_gt[1] ? 2'd1 : memb_gt[2] ? 2'd2 : 2'd3;
+
     wire [MAGW-1:0] one_bp  = {{(MAGW-1){1'b0}}, 1'b1} << bp;
     wire [MAGW-1:0] half_bp = one_bp >> 1;
 
@@ -280,12 +338,41 @@ module t1_core #(
         end
     endtask
 
+    // No decision at the current row: jump to the next member row of the
+    // column, or past the column when there is none.
+    task automatic skip;
+        begin
+            if (memb_gt != 4'd0) begin
+                kk <= next_memb;
+                state <= S_SCAN;
+            end else begin
+                next_column;
+            end
+        end
+    endtask
+
     wire [8:0] max_passes = {3'd0, cmd_numbps, 1'b0} + {4'd0, cmd_numbps} - 9'd2;  // 3*numbps-2
     wire cmd_bad = (cmd_w == 6'd0) || (cmd_w > 6'd32) || (cmd_h == 6'd0) || (cmd_h > 6'd32) ||
                    (cmd_nbytes > MAX_BYTES[15:0]) ||
                    ((cmd_npasses != 8'd0) &&
                     ((cmd_numbps == 5'd0) || ({27'd0, cmd_numbps} > MAGW - 1)));
 
+    // magnitude write (sign coding sets, refinement adds or subtracts half)
+    always @(*) begin
+        mag_we = 1'b0;
+        mag_wd = one_bp | half_bp;
+        if (state == S_WAIT && mq_ack) begin
+            if (act == A_SC) begin
+                mag_we = 1'b1;
+            end else if (act == A_MR) begin
+                mag_we = 1'b1;
+                mag_wd = mq_bit ? (mag_c + half_bp) : (mag_c - half_bp);
+            end
+        end
+    end
+
+    integer ol;
+    wire [31:0] sig_row = sig[{oy, 5'd0} +: 32];
     always @(posedge clk) begin
         if (rst) begin
             state <= S_IDLE;
@@ -295,10 +382,10 @@ module t1_core #(
             cx_x <= 5'd0; y0 <= 6'd0; kk <= 2'd0;
             act <= A_ZC; cx_reg <= 5'd0; sc_xor <= 1'b0; u_hi <= 1'b0; from_spp <= 1'b0;
             sig <= 1024'd0; neg <= 1024'd0; vis <= 1024'd0; refd <= 1024'd0;
-            out_valid <= 1'b0; out_neg <= 1'b0; out_mag <= {MAGW{1'b0}};
-            out_x <= 5'd0; out_y <= 5'd0; out_eol <= 1'b0; out_last <= 1'b0;
+            out_valid <= 1'b0; out_neg <= 32'd0; out_mag <= {(32*MAGW){1'b0}};
+            out_y <= 5'd0; out_w <= 6'd0; out_last <= 1'b0;
             out_tag <= {TAGW{1'b0}};
-            ox <= 5'd0; oy <= 5'd0; o_done <= 1'b0;
+            oy <= 5'd0; o_done <= 1'b0;
             err_t1 <= 1'b0;
         end else begin
             if (err_clr) err_t1 <= 1'b0;
@@ -323,15 +410,15 @@ module t1_core #(
                     case (ptype)
                         P_SPP: if (!sig_c && nbr_any) begin
                             act <= A_ZC; cx_reg <= zc_cx; state <= S_ISSUE;
-                        end else advance;
+                        end else skip;
                         P_MRP: if (sig_c && !vis_c) begin
                             act <= A_MR; cx_reg <= mr_cx; state <= S_ISSUE;
-                        end else advance;
+                        end else skip;
                         default: if (kk == 2'd0 && rl_ok) begin
                             act <= A_RL; cx_reg <= 5'd17; state <= S_ISSUE;
                         end else if (!sig_c && !vis_c) begin
                             act <= A_ZC; cx_reg <= zc_cx; state <= S_ISSUE;
-                        end else advance;
+                        end else skip;
                     endcase
                 end
                 S_ISSUE: if (mq_ready) state <= S_WAIT;
@@ -349,12 +436,10 @@ module t1_core #(
                         A_SC: begin
                             sig[ci] <= 1'b1;
                             neg[ci] <= mq_bit ^ sc_xor;
-                            mag[ci] <= one_bp | half_bp;
                             if (from_spp) vis[ci] <= 1'b1;
                             advance;
                         end
                         A_MR: begin
-                            mag[ci] <= mq_bit ? (mag[ci] + half_bp) : (mag[ci] - half_bp);
                             refd[ci] <= 1'b1;
                             advance;
                         end
@@ -381,7 +466,7 @@ module t1_core #(
                 end
                 S_FIN: if (mq_ready) state <= S_FINW;
                 S_FINW: if (mq_finished) begin
-                    ox <= 5'd0; oy <= 5'd0; o_done <= 1'b0;
+                    oy <= 5'd0; o_done <= 1'b0;
                     state <= S_OUT;
                 end
                 S_OUT: begin
@@ -389,19 +474,14 @@ module t1_core #(
                     if (!out_valid || out_ready) begin
                         if (!o_done) begin
                             out_valid <= 1'b1;
-                            out_neg <= sig[{oy, ox}] & neg[{oy, ox}];
-                            out_mag <= sig[{oy, ox}] ? mag[{oy, ox}] : {MAGW{1'b0}};
-                            out_x <= ox;
+                            out_neg <= sig_row & neg[{oy, 5'd0} +: 32];
+                            for (ol = 0; ol < 32; ol = ol + 1)
+                                out_mag[ol*MAGW +: MAGW] <= sig_row[ol] ? mag_rd[ol] : {MAGW{1'b0}};
                             out_y <= oy;
-                            out_eol <= ({1'b0, ox} + 6'd1 == bw);
-                            out_last <= ({1'b0, ox} + 6'd1 == bw) && ({1'b0, oy} + 6'd1 == bh);
-                            if ({1'b0, ox} + 6'd1 == bw) begin
-                                ox <= 5'd0;
-                                oy <= oy + 5'd1;
-                                if ({1'b0, oy} + 6'd1 == bh) o_done <= 1'b1;
-                            end else begin
-                                ox <= ox + 5'd1;
-                            end
+                            out_w <= bw;
+                            out_last <= ({1'b0, oy} + 6'd1 == bh);
+                            oy <= oy + 5'd1;
+                            if ({1'b0, oy} + 6'd1 == bh) o_done <= 1'b1;
                         end else begin
                             state <= S_IDLE;
                         end

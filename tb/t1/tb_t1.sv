@@ -1,6 +1,7 @@
 `timescale 1ns/1ps
 // t1_core block-level test: replays code-blocks from tools/j2kref vectors
-// (+VEC=file.t1.txt) and compares every coefficient bit for bit.
+// (+VEC=file.t1.txt) and compares every coefficient bit for bit (one row of
+// the block per output beat; lanes beyond the block width must be zero).
 // +STALL=n gives n% random idle cycles on both the byte input and the
 // coefficient output; +SEED=s sets the random seed.
 module tb_t1;
@@ -18,10 +19,12 @@ module tb_t1;
     reg [7:0]  s_data;
     reg        s_valid = 0;
     wire       s_ready;
-    wire       out_valid, out_neg, out_eol, out_last;
+    wire       out_valid, out_last;
     reg        out_ready = 0;
-    wire [MAGW-1:0] out_mag;
-    wire [4:0] out_x, out_y;
+    wire [31:0] out_neg;
+    wire [32*MAGW-1:0] out_mag;
+    wire [4:0] out_y;
+    wire [5:0] out_w;
     wire [31:0] out_tag;
     wire       err_t1, busy;
 
@@ -32,10 +35,12 @@ module tb_t1;
         .cmd_nbytes(cmd_nbytes), .cmd_tag(32'd0),
         .s_data(s_data), .s_valid(s_valid), .s_ready(s_ready),
         .out_valid(out_valid), .out_ready(out_ready), .out_neg(out_neg), .out_mag(out_mag),
-        .out_x(out_x), .out_y(out_y), .out_eol(out_eol), .out_last(out_last), .out_tag(out_tag),
+        .out_y(out_y), .out_w(out_w), .out_last(out_last), .out_tag(out_tag),
         .err_t1(err_t1), .err_clr(1'b0), .busy(busy));
 
-    integer fd, r, stall, seed, nblk, nerr, ncoef, i, k;
+    integer fd, r, stall, seed, nblk, nerr, ncoef, i, k, ln, bad;
+    reg              g_neg;
+    reg [MAGW-1:0]   g_mag;
     integer f_comp, f_res, f_bidx, f_or, f_w, f_h, f_nb, f_np, f_nbytes, f_cbx, f_cby, f_sw, f_sh;
     reg [8*8-1:0] tok;
     reg [7:0] bytes [0:65535];
@@ -107,17 +112,28 @@ module tb_t1;
             feed_idx = 0; feed_n = f_nbytes; feeding = 1;
             wait (!cmd_ready);          // accepted: the core left IDLE
             cmd_valid <= 0;
-            k = 0;
-            while (k < f_w * f_h) begin
+            k = 0;   // row
+            while (k < f_h) begin
                 @(posedge clk);
                 if (out_valid && out_ready) begin
-                    if (out_x != k % f_w || out_y != k / f_w ||
-                        out_neg != exp_neg[k] || out_mag != exp_mag[k][MAGW-1:0] ||
-                        out_last != (k == f_w * f_h - 1) || out_eol != (k % f_w == f_w - 1)) begin
-                        if (nerr < 20)
-                            $display("MISMATCH blk %0d (c%0d r%0d b%0d cb %0d,%0d) coef %0d: got neg=%0d mag=%0h x=%0d y=%0d exp neg=%0d mag=%0h",
-                                     nblk, f_comp, f_res, f_bidx, f_cbx, f_cby, k, out_neg, out_mag, out_x, out_y,
-                                     exp_neg[k], exp_mag[k]);
+                    bad = (out_y != k[4:0]) || (out_w != f_w[5:0]) || (out_last != (k == f_h - 1));
+                    for (ln = 0; ln < 32; ln = ln + 1) begin
+                        g_neg = out_neg[ln];
+                        g_mag = out_mag[ln*MAGW +: MAGW];
+                        if (ln < f_w) begin
+                            if (g_neg != exp_neg[k*f_w+ln] || g_mag != exp_mag[k*f_w+ln][MAGW-1:0]) begin
+                                if (nerr < 20)
+                                    $display("MISMATCH blk %0d (c%0d r%0d b%0d cb %0d,%0d) x=%0d y=%0d: got neg=%0d mag=%0h exp neg=%0d mag=%0h",
+                                             nblk, f_comp, f_res, f_bidx, f_cbx, f_cby, ln, k, g_neg, g_mag,
+                                             exp_neg[k*f_w+ln], exp_mag[k*f_w+ln]);
+                                bad = 1;
+                            end
+                        end else if (g_neg || g_mag != 0) begin
+                            bad = 1;
+                        end
+                    end
+                    if (bad) begin
+                        if (nerr < 20) $display("MISMATCH blk %0d row %0d (y=%0d w=%0d last=%0d)", nblk, k, out_y, out_w, out_last);
                         nerr = nerr + 1;
                     end
                     k = k + 1;
