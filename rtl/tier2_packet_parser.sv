@@ -93,7 +93,13 @@ module tier2_packet_parser #(
     output reg               done,
     output reg               error,
     output reg  [7:0]        err_code,
-    output reg               err_range
+    output reg               err_range,
+
+    // packet start (one cycle, before its first header byte is taken), for
+    // dci_checker's tile-part placement check
+    output reg               pkt_start,
+    output reg  [1:0]        pkt_comp,
+    output reg  [2:0]        pkt_res
 );
     localparam integer LV  = $clog2(MAXCB) + 1;           // tag tree levels
     localparam integer TA  = $clog2((MAXCB * MAXCB * 4) / 3 + 1);
@@ -454,6 +460,9 @@ module tier2_packet_parser #(
             error      <= 1'b0;
             err_code   <= 8'd0;
             err_range  <= 1'b0;
+            pkt_start  <= 1'b0;
+            pkt_comp   <= 2'd0;
+            pkt_res    <= 3'd0;
             for (i = 0; i < 3; i = i + 1) begin
                 bw[i] <= 16'd0; bh[i] <= 16'd0;
                 px0[i] <= 8'd0; py0[i] <= 8'd0; px1[i] <= 8'd0; py1[i] <= 8'd0;
@@ -462,6 +471,7 @@ module tier2_packet_parser #(
                 lw[i] <= '0; loff[i] <= '0;
             end
         end else begin
+            pkt_start <= 1'b0;
             if (take) begin
                 if (need_fetch) begin
                     bbuf <= t_data;
@@ -615,7 +625,10 @@ module tier2_packet_parser #(
                              (ccnt_x[2] == 12'd0 || ccnt_y[2] == 12'd0)) begin
                     state <= S_NEXT;               // empty resolution: no packet
                 end else begin
-                    state <= S_PRES;
+                    state     <= S_PRES;
+                    pkt_start <= 1'b1;
+                    pkt_comp  <= p_c;
+                    pkt_res   <= p_r;
                 end
             end
             S_PRES: if (take) begin

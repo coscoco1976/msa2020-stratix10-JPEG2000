@@ -9,7 +9,10 @@
 #   3. check the Python reference model (tools/j2kref) against OpenJPEG:
 #      5/3 bit-exact, 9/7 within +-1 (OpenJPEG decodes 9/7 in floating point,
 #      the model and the RTL use the fixed point of rtl/idwt97.sv); streams
-#      outside the profile must be rejected
+#      outside the profile must be rejected; DCI conformance check
+#      (tools/j2kref/dci_check.py) on every stream and on the deliberately
+#      non-conforming DCI streams of tools/rtl/dci_mutants.py (full run only),
+#      each of which must raise the rule it breaks
 #   4. write RTL vectors from the model (coefficient store with COEF_W 16 and 32)
 #   5. simulate with Verilator and compare bit by bit with the model:
 #        tb_t1   t1_core + mq_decoder, every code-block, with and without stalls
@@ -23,6 +26,8 @@
 #        tb_pix  pixel_out (inverse ICT/RCT, rounding, level shift, clamp) on
 #                the IDWT output, random gaps and backpressure
 #        error streams must raise an error flag; a corrupted stream must not hang
+#        dci_checker (in j2k_frontend): dci_viol/dci_warn equal to the model on
+#                every stream, the DCI mutants and the byte-limit edge cases
 #
 # Needs: verilator >= 5.0, python3, opj_compress/opj_decompress (OpenJPEG 2.x).
 # Icarus Verilog is not used: the testbenches use SystemVerilog constructs
@@ -106,7 +111,8 @@ lint dequant32          -GCOEF_W=32 "$RTL/dequant.sv"
 lint pixel_out          "$RTL/pixel_out.sv"
 lint codestream_parser  "$RTL/codestream_parser.sv"
 lint tier2_packet_parser "$RTL/tier2_packet_parser.sv"
-lint j2k_frontend       --top-module j2k_frontend "$RTL/j2k_frontend.sv" \
+lint dci_checker        "$RTL/dci_checker.sv"
+lint j2k_frontend       --top-module j2k_frontend "$RTL/j2k_frontend.sv" "$RTL/dci_checker.sv" \
                         "$RTL/codestream_parser.sv" "$RTL/tier2_packet_parser.sv" \
                         "$RTL/t1_core.sv" "$RTL/mq_decoder.sv" "$RTL/coef_writer.sv"
 
@@ -120,10 +126,19 @@ if ! "$PY" "$ROOT/tools/rtl/gen_streams.py" "${GEN[@]}" >"$LOG/gen_streams.log" 
     echo "stream generation failed" >&2
     exit 1
 fi
+if [ "$QUICK" = 0 ]; then
+    if ! "$PY" "$ROOT/tools/rtl/dci_mutants.py" --streams "$STREAMS" >>"$LOG/gen_streams.log" 2>&1; then
+        cat "$LOG/gen_streams.log"
+        echo "DCI mutant generation failed" >&2
+        exit 1
+    fi
+else
+    : >"$STREAMS/dci.txt"
+fi
 OKS=$(awk '$2=="ok"{print $1}' "$STREAMS/streams.txt")
 ERRS=$(awk '$2=="err"{print $1}' "$STREAMS/streams.txt")
 FUZZ=$(awk '$2=="fuzz"{print $1}' "$STREAMS/streams.txt")
-say "  $(wc -l <"$STREAMS/streams.txt") streams in $STREAMS"
+say "  $(wc -l <"$STREAMS/streams.txt") streams, $(wc -l <"$STREAMS/dci.txt") DCI checks in $STREAMS"
 
 # ------------------------------------------------------------------ 3. model
 say "== reference model vs OpenJPEG"
@@ -140,6 +155,27 @@ for n in $ERRS; do
         ok "model rejects $n"
     fi
 done
+
+# DCI conformance: the model's dci_viol/dci_warn masks (the RTL must match them)
+DCI_CHECK="$ROOT/tools/j2kref/dci_check.py"
+declare -A DMASK
+for n in $OKS $ERRS; do
+    DMASK[$n]=$("$PY" "$DCI_CHECK" "$STREAMS/$n.j2k" --mask 2>"$LOG/dci_$n.log")
+done
+for n in $OKS; do
+    case "$n" in
+        dci*) run_sim "model dci $n conforms" "$PY" "$DCI_CHECK" "$STREAMS/$n.j2k" --expect - - ;;
+    esac
+done
+# each mutant must raise the rules it names in the model ("-": none)
+while read -r -u 3 n lf lc ev ew; do
+    [ -n "$n" ] || continue
+    run_sim "model dci $n" "$PY" "$DCI_CHECK" "$STREAMS/$n.j2k" --lim-frame "$lf" --lim-comp "$lc" \
+        --expect "$ev" "$ew"
+    DMASK[$n]=$("$PY" "$DCI_CHECK" "$STREAMS/$n.j2k" --lim-frame "$lf" --lim-comp "$lc" --mask)
+done 3<"$STREAMS/dci.txt"
+# dci_args <name>: tb_fe plusargs comparing dci_viol/dci_warn with the model
+dci_args() { local v w; read -r v w <<<"${DMASK[$1]}"; printf '+DCI=%s +DCIW=%s' "$v" "$w"; }
 
 # ------------------------------------------------------------------ 4. vectors
 say "== RTL vectors"
@@ -162,7 +198,7 @@ build() {
 }
 build t1   --top-module tb_t1 "$ROOT/tb/t1/tb_t1.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
 build idwt --top-module tb_idwt "$ROOT/tb/idwt/tb_idwt.sv" "$RTL/idwt97.sv"
-FE_SRC=("$ROOT/tb/fe/tb_fe.sv" "$RTL/j2k_frontend.sv" "$RTL/codestream_parser.sv"
+FE_SRC=("$ROOT/tb/fe/tb_fe.sv" "$RTL/j2k_frontend.sv" "$RTL/dci_checker.sv" "$RTL/codestream_parser.sv"
         "$RTL/tier2_packet_parser.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv" "$RTL/coef_writer.sv")
 build fe16 --top-module tb_fe "${FE_SRC[@]}"
 build fe32 --top-module tb_fe -GCOEF_W=32 "${FE_SRC[@]}"
@@ -197,8 +233,10 @@ done
 say "== front end (codestream -> coefficient store)"
 for n in $OKS; do
     nb=$(grep -c '^B' "$V16/$n.t1.txt")
+    # shellcheck disable=SC2046
     run_sim "fe16 $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V16/$n.layout.txt" \
-        +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +QUANT="$V16/$n.quant.txt" +STALL=20 +SEED=5
+        +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +QUANT="$V16/$n.quant.txt" +STALL=20 +SEED=5 \
+        $(dci_args "$n")
     if [ "$QUICK" = 0 ]; then
         run_sim "fe16 $n nostall" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V16/$n.layout.txt" \
             +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +STALL=0
@@ -231,11 +269,20 @@ done
 
 say "== front end error handling"
 for n in $ERRS; do
-    run_sim "fe16 rejects $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +EXPECT_ERR=1
+    # shellcheck disable=SC2046
+    run_sim "fe16 rejects $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +EXPECT_ERR=1 $(dci_args "$n")
 done
 for n in $FUZZ; do
     run_sim "fe16 $n terminates" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +STALL=10 +ANY_END=1
 done
+
+say "== DCI conformance flags (dci_checker vs model)"
+while read -r -u 3 n lf lc _ _; do
+    [ -n "$n" ] || continue
+    # shellcheck disable=SC2046
+    run_sim "fe16 dci $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +DCI_ONLY=1 +LIMF="$lf" +LIMC="$lc" \
+        +STALL=20 +SEED=3 $(dci_args "$n")
+done 3<"$STREAMS/dci.txt"
 
 # ------------------------------------------------------------------ summary
 say ""

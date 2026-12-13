@@ -12,12 +12,14 @@ DDR coefficient store -> dequant -> sample buffer -> idwt97 (in place) -> pixel_
 ```
 
 `j2k_frontend.sv` wires the first four blocks together (codestream in,
-Avalon-MM coefficient writes out).
+Avalon-MM coefficient writes out) and runs `dci_checker.sv` beside them on the
+same input bytes.
 
 | Module | What it does | Verified by |
 |---|---|---|
 | `codestream_parser.sv` | SOC, SIZ, COD (incl. user precinct sizes and MCT), QCD (styles 0/1/2, derived style expanded per subband), POC in the main header or the first tile-part header, SOT/Psot, several tile-parts, skips COM/TLM/PLM/CRG/CAP/CPF/PLT; publishes the image and quantisation parameters; streams tile body bytes; fails closed with `err_code` on anything outside the profile or a truncated stream | `tb_fe` on all streams (parameters compared with the model), out-of-profile streams and a truncated stream |
 | `tier2_packet_parser.sv` | packet order for all 5 progressions and for POC entries (OpenJPEG order, precinct position order for RPCL/PCRL/CPRL), precincts per resolution (default or user sizes such as the DCI 128/256), subband geometry, per-precinct inclusion and zero bit-plane tag trees (RAM, OpenJPEG algorithm), pass-count codewords, Lblock, segment lengths, bit unstuffing, header alignment; dispatches every code-block (non-included ones with 0 passes) with its body bytes; `err_range` when zero bit-planes ≥ Mb | `tb_fe` |
+| `dci_checker.sv` | DCI codestream conformance check, passive (watches the input bytes and the Tier-2 packet starts, never stalls the decoder): one sticky bit per broken rule on `dci_viol[25:0]` and per warning on `dci_warn[2:0]` (bit list in `tools/j2kref/dci_check.py`), `dci_done` at EOC or the last byte, `dci_err` = any violation. Byte limits come from the host (`lim_frame`, `lim_comp`), since the frame rate is not in the codestream. After a decode error the front end keeps accepting bytes so the check still reaches the end of the frame | `tb_fe` on every stream, 24 deliberately non-conforming DCI streams and the byte-limit edges, compared bit by bit with the model |
 | `mq_decoder.sv` | MQ arithmetic decoder (T.800 Annex C): 19 contexts, INITDEC/BYTEIN with 0xFF stuffing, renormalisation, 0xFF fill past the segment end | `tb_t1` |
 | `t1_core.sv` | significance propagation, magnitude refinement and cleanup passes incl. run-length and sign coding (T.800 Annex D), code-block style 0, up to 32×32; passes truncated to 3·numbps−2; `err_t1` on malformed commands; output in OpenJPEG half units | `tb_t1` on every code-block of every stream, with random stalls |
 | `coef_writer.sv` | packs coefficients into 512-bit words (COEF_W 16 or 32), byte enables for partial words, saturation with sticky `err_ovf` for the wide-mode retry | `tb_fe` with COEF_W 16 and 32 |
@@ -48,6 +50,31 @@ streams through the RTL, plus a stream with the precinct sizes the other way
 round (256×256 at resolution 0, 128×128 above); full 2048×1080 and 4096×2160 cinema streams were decoded with the model
 only (max ±1 against OpenJPEG).
 
+## DCI codestream conformance
+
+`tools/j2kref/dci_check.py` (also `j2kref.py dci FRAME`) checks one frame
+against DCI 1.4.5 section 4.3.3 and ISO/IEC 15444-1 Table A.46 (Rsiz 3/4) and
+lists every broken rule; `rtl/dci_checker.sv` raises the same bits in
+hardware. The rules and their sources are in the module docstring. Points
+where the usual checklists differ from the texts:
+
+- PLT is optional (A.46), PLM is not mentioned anywhere and is allowed; PPM
+  and PPT are forbidden. TLM is required (DCI 4.3.3).
+- SOP/EPH are optional (Scod = 0000 0esp). The decoder itself still rejects
+  them (`codestream_parser` `err_code`, j2kref too), so a conforming frame with
+  SOP/EPH is flagged as conforming by the checker but not decoded yet.
+- 5/3 is allowed by A.46; it is only a warning here because DCPs use 9/7.
+- The byte limits include all headers; the per-component limit is applied to
+  the Psot of each of the first three tile-parts (for 4K: the 2K part). Defaults
+  are 24 fps (1,302,083 / 1,041,666 bytes); 2K48 is 651,041 / 520,833.
+
+`tools/rtl/dci_mutants.py` builds the non-conforming streams (Rsiz 0, 10-bit
+samples, TLM wrong or missing, PPM, PPT, RGN, POC in 2K, wrong or missing 4K
+POC, QCD in a tile-part header, EPC, tile-parts out of order or split, byte
+limits one byte under and exactly at the frame/component size) and the
+allowed variants (PLT, PLM, TNsot 0, TLM ST 0). Each must raise the rule it
+breaks in the model, and the RTL must give the same bits.
+
 ## Not done yet (honest gaps)
 
 - Throughput: this is one `t1_core` processing one scan position per cycle and
@@ -74,8 +101,8 @@ only (max ±1 against OpenJPEG).
 ## Regression
 
 ```bash
-tools/rtl/regress.sh            # full: 31 streams, 386 checks, about 12 minutes with 3 jobs
-tools/rtl/regress.sh --quick    # 4 streams, 58 checks, a few minutes
+tools/rtl/regress.sh            # full: 31 streams + 24 DCI checks, 439 checks, about 13 minutes
+tools/rtl/regress.sh --quick    # 4 streams, 60 checks, a few minutes
 ```
 
 Needs Verilator ≥ 5.0, Python 3 and OpenJPEG 2.x (`opj_compress`,
