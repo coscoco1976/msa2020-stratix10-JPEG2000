@@ -20,7 +20,7 @@ module j2k_frontend #(
     parameter integer MAGW     = 20,
     parameter integer MAXCB    = 64,
     parameter integer MAX_DESC = 8192,
-    parameter integer NT1      = 16     // Tier-1 cores (see rtl/README.md, Tier-1 throughput)
+    parameter integer NT1      = 12     // Tier-1 cores (see rtl/README.md, Tier-1 throughput)
 ) (
     input  wire                     clk,
     input  wire                     rst,

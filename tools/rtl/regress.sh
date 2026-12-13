@@ -16,7 +16,7 @@
 #        tb_idwt idwt97 per component (5/3 and 9/7), random waitrequest/latency
 #        tb_fe   j2k_frontend (codestream_parser -> tier2_packet_parser ->
 #                t1_cluster -> coef_row_writer) on the whole .j2k, COEF_W 16
-#                and 32, with 1, 3 and 16 Tier-1 cores (same memory image)
+#                and 32, with 1, 3 and 12 Tier-1 cores (same memory image)
 #        error streams must raise an error flag; a corrupted stream must not hang
 #
 # Needs: verilator >= 5.0, python3, opj_compress/opj_decompress (OpenJPEG 2.x).
@@ -94,7 +94,7 @@ lint() {
 lint mq_decoder         "$RTL/mq_decoder.sv"
 lint t1_core            "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
 lint t1_cluster1        -GNCORE=1 --top-module t1_cluster "$RTL/t1_cluster.sv" "$RTL/t1_fifo.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
-lint t1_cluster16       -GNCORE=16 --top-module t1_cluster "$RTL/t1_cluster.sv" "$RTL/t1_fifo.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
+lint t1_cluster12       -GNCORE=12 --top-module t1_cluster "$RTL/t1_cluster.sv" "$RTL/t1_fifo.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
 lint coef_writer16      "$RTL/coef_writer.sv"
 lint coef_writer32      -GCOEF_W=32 "$RTL/coef_writer.sv"
 lint coef_row_writer16  "$RTL/coef_row_writer.sv"

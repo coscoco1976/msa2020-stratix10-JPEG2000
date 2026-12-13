@@ -8,8 +8,10 @@ grain (many passes in the high subbands). 12-bit, 3 components, 9/7, 32x32
 code-blocks, no MCT, default precincts (the profile tools/j2kref and the RTL
 accept today).
 
-Rates follow the DCI limit of 250 Mbit/s: at 24 fps that is at most
-1,302,083 bytes per frame (the worst single frame), at 60 fps 520,833 bytes.
+Sizes follow the DCI 1.4.5 per-frame limits: 1,302,083 bytes for 2K and 4K
+at 24 fps, 651,041 bytes for 2K at 48 fps. Two 4K60 streams are kept for
+comparison: 520,833 bytes (250 Mbit/s) and 1,041,666 bytes (500 Mbit/s); DCI
+does not require 4K60.
 
     tools/rtl/gen_perf_streams.py --out DIR [--only NAME[,NAME]]
 
@@ -28,12 +30,16 @@ import numpy as np
 MAXV = 4095
 FRAME_24 = 250_000_000 // 8 // 24      # 1,302,083 bytes
 FRAME_60 = 250_000_000 // 8 // 60      #   520,833 bytes
+FRAME_2K48 = 651_041                    # DCI 2K 48 FPS cap per frame
+FRAME_60_500 = 500_000_000 // 8 // 60  # 1,041,666 bytes (4K60 at 500 Mbit/s)
 
 # name, width, height, NL, target bytes per frame
 STREAMS = [
     ("perf2k_24", 2048, 1080, 5, FRAME_24),
     ("perf4k_24", 4096, 2160, 6, FRAME_24),
     ("perf4k_60", 4096, 2160, 6, FRAME_60),
+    ("perf2k_48", 2048, 1080, 5, FRAME_2K48),
+    ("perf4k_60h", 4096, 2160, 6, FRAME_60_500),
 ]
 
 

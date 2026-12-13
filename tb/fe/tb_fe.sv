@@ -12,7 +12,7 @@
 // Tier-2 finish cycle and the busy share of each Tier-1 core.
 module tb_fe;
     parameter integer COEF_W = 16;
-    parameter integer NT1 = 16;
+    parameter integer NT1 = 12;
     localparam integer NCOMP = 3;
     localparam integer AVW = 512;
     localparam integer AW = 32;

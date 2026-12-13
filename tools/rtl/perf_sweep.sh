@@ -2,7 +2,7 @@
 # Tier-1 throughput sweep: frame cycle counts of the front end (codestream ->
 # coefficient store) on full-size DCI-like streams for several core counts.
 #
-#   tools/rtl/perf_sweep.sh [--cores "8 12 16 24"] [--work DIR] [--streams "perf4k_60 ..."] [--check]
+#   tools/rtl/perf_sweep.sh [--cores "6 8 10 12 16"] [--work DIR] [--streams "perf4k_60 ..."] [--check]
 #
 # Generates the streams with tools/rtl/gen_perf_streams.py (numpy, OpenJPEG),
 # builds tb_fe once per core count (verilator) and prints one line per run:
@@ -15,8 +15,8 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="$ROOT/build/perf"
-CORES="8 12 16 24"
-STREAMS="perf4k_60 perf4k_24 perf2k_24"
+CORES="6 8 10 12 16"
+STREAMS="perf4k_24 perf2k_24 perf2k_48 perf4k_60 perf4k_60h"
 CHECK=0
 while [ $# -gt 0 ]; do
     case "$1" in
