@@ -438,11 +438,13 @@ def tier2(cs: Codestream) -> list[list[list[list[CodeBlock]]]]:
     layer = 0
     cs.emit_order = []
     cs.packets = []
+    cs.pkt_pos = []      # byte offset of each packet in tile_data (DCI tile-part check)
     for r, c, p in packet_order(cs):
         bands = res_all[c][r]
         if all(b.w == 0 or b.h == 0 for b in bands):
             continue  # empty resolution: no packet
         cs.packets.append((r, c, p))
+        cs.pkt_pos.append(pos)
         # code-blocks of this precinct, per band, raster inside the precinct
         pblk = []
         for bi, band in enumerate(bands):
@@ -1134,6 +1136,11 @@ def main() -> int:
     p.add_argument("--dw", type=int, default=27)
     p.add_argument("--coef-w", type=int, default=16)
     p.set_defaults(fn=cmd_vectors)
+    sub.add_parser("dci", help="DCI codestream conformance check (see dci_check.py)",
+                   add_help=False)
+    if len(sys.argv) > 1 and sys.argv[1] == "dci":
+        import dci_check   # same directory; takes its own options
+        return dci_check.main(sys.argv[2:])
     args = ap.parse_args()
     try:
         return args.fn(args)

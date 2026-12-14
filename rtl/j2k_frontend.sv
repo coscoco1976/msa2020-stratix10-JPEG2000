@@ -9,6 +9,13 @@
 // tier2_packet_parser's command/byte interface and coef_writer's input stream
 // stay the same.
 //
+// dci_checker watches the same input bytes and reports DCI codestream rule
+// violations on dci_viol / dci_warn (see rtl/dci_checker.sv for the bits);
+// lim_frame / lim_comp are the byte limits for the frame rate in use. It does
+// not stop decoding. After a parse or Tier-2 error the front end keeps taking
+// (and dropping) input bytes up to s_last, so the checker sees the whole
+// frame and the source is not left stalled.
+//
 // cfg_base / cfg_rwords (coefficient store layout) are written by the host,
 // same as tools/j2kref coef_layout. The coding parameters decoded from the
 // codestream are exported on cfg_* for the IDWT stage and the host.
@@ -33,6 +40,14 @@ module j2k_frontend #(
     // coefficient store layout (host)
     input  wire [NCOMP*19*AW-1:0]   cfg_base,
     input  wire [NCOMP*19*16-1:0]   cfg_rwords,
+
+    // DCI conformance (host limits, results)
+    input  wire [31:0]              lim_frame,      // 24 fps: 1302083, 2K 48 fps: 651041
+    input  wire [31:0]              lim_comp,       // 24 fps: 1041666, 2K 48 fps: 520833
+    output wire [25:0]              dci_viol,
+    output wire [2:0]               dci_warn,
+    output wire                     dci_done,
+    output wire                     dci_err,
 
     // decoded coding parameters
     output wire                     cfg_valid,
@@ -80,10 +95,28 @@ module j2k_frontend #(
     wire [7:0] t_data;
     wire       t_valid, t_ready, t_eoc;
     wire       ps_done;
+    wire       ps_ready;
+    wire       pkt_start;
+    wire [1:0] pkt_comp;
+    wire [2:0] pkt_res;
+    wire       dci_is4k;
+
+    // drain the input after a parse / Tier-2 error (the checker needs the rest)
+    assign s_ready = ps_ready || err_parse || err_t2;
+
+    dci_checker u_dci (
+        .clk(clk), .rst(rst),
+        .s_data(s_data), .s_acc(s_valid && s_ready), .s_last(s_last),
+        .lim_frame(lim_frame), .lim_comp(lim_comp),
+        .pkt_start(pkt_start), .pkt_comp(pkt_comp), .pkt_res(pkt_res),
+        .t_take(t_valid && t_ready),
+        .dci_viol(dci_viol), .dci_warn(dci_warn), .dci_done(dci_done), .dci_is4k(dci_is4k)
+    );
+    assign dci_err = |dci_viol;
 
     codestream_parser #(.NCOMP(NCOMP)) u_parse (
         .clk(clk), .rst(rst),
-        .s_data(s_data), .s_valid(s_valid), .s_ready(s_ready), .s_last(s_last),
+        .s_data(s_data), .s_valid(s_valid), .s_ready(ps_ready), .s_last(s_last),
         .cfg_valid(cfg_valid), .cfg_width(cfg_width), .cfg_height(cfg_height),
         .cfg_ncomp(cfg_ncomp), .cfg_prec(cfg_prec), .cfg_signed(cfg_signed),
         .cfg_nl(cfg_nl), .cfg_prog(cfg_prog), .cfg_guard(cfg_guard), .cfg_rev(cfg_rev),
@@ -116,7 +149,8 @@ module j2k_frontend #(
         .cmd_nbytes(c_nbytes), .cmd_comp(c_comp), .cmd_res(c_res), .cmd_bidx(c_bidx),
         .cmd_cbx(c_cbx), .cmd_cby(c_cby),
         .o_data(b_data), .o_valid(b_valid), .o_ready(b_ready),
-        .done(t2_done), .error(err_t2), .err_code(err_t2_code), .err_range(err_range)
+        .done(t2_done), .error(err_t2), .err_code(err_t2_code), .err_range(err_range),
+        .pkt_start(pkt_start), .pkt_comp(pkt_comp), .pkt_res(pkt_res)
     );
 
     wire            q_valid, q_ready, q_neg, q_eol, q_last;
@@ -149,7 +183,7 @@ module j2k_frontend #(
         .blk_done(blk_done), .err_ovf(err_ovf), .err_clr(err_clr)
     );
 
-    wire unused_ok = ps_done | (|c_res) | (|cfg_prog);
+    wire unused_ok = ps_done | (|c_res) | (|cfg_prog) | dci_is4k;
 endmodule
 
 `default_nettype wire

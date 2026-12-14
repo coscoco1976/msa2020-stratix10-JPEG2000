@@ -9,6 +9,10 @@
 // plusargs: +J2K=<file> +LAYOUT=<layout.txt> +CMEM=<cmem.txt> +NBLK=<n>
 //           [+QUANT=<quant.txt>] [+STALL=<percent>] [+SEED=<n>] [+EXPECT_ERR=1]
 // +QUANT also checks the published image/quantisation parameters.
+// DCI conformance: +DCI=<viol hex> [+DCIW=<warn hex>] compares dci_viol /
+// dci_warn with tools/j2kref/dci_check.py --mask; +LIMF / +LIMC set the byte
+// limits (default 24 fps: 1302083 / 1041666); +DCI_ONLY=1 checks only the DCI
+// flags (decode errors allowed, nothing else compared).
 module tb_fe;
     parameter integer COEF_W = 16;
     localparam integer NCOMP = 3;
@@ -45,11 +49,17 @@ module tb_fe;
     wire [2:0] cfg_nl, cfg_guard;
     wire [19*5-1:0] cfg_expn;
     wire [19*11-1:0] cfg_mant;
+    reg  [31:0] lim_frame, lim_comp;
+    wire [25:0] dci_viol;
+    wire [2:0]  dci_warn;
+    wire        dci_done, dci_err;
 
     j2k_frontend #(.NCOMP(NCOMP), .COEF_W(COEF_W), .AVW(AVW), .AW(AW)) dut (
         .clk(clk), .rst(rst),
         .s_data(s_data), .s_valid(s_valid), .s_ready(s_ready), .s_last(s_last),
         .cfg_base(cfg_base), .cfg_rwords(cfg_rwords),
+        .lim_frame(lim_frame), .lim_comp(lim_comp),
+        .dci_viol(dci_viol), .dci_warn(dci_warn), .dci_done(dci_done), .dci_err(dci_err),
         .cfg_valid(cfg_valid), .cfg_width(cfg_width), .cfg_height(cfg_height),
         .cfg_ncomp(cfg_ncomp), .cfg_prec(cfg_prec), .cfg_signed(cfg_signed),
         .cfg_nl(cfg_nl), .cfg_rev(cfg_rev), .cfg_mct(cfg_mct), .cfg_guard(cfg_guard),
@@ -115,7 +125,29 @@ module tb_fe;
         end
     end
 
+    // DCI flags vs the model; returns the number of problems
+    function automatic integer check_dci();
+        if (!want_dci) return 0;
+        if (!dci_done) begin
+            $display("FAIL dci_done not set");
+            return 1;
+        end
+        if (dci_viol != exp_viol || (want_dciw && dci_warn != exp_warn[2:0])) begin
+            $display("FAIL dci_viol=%07h dci_warn=%0h, model %07h %0h (diff %07h)", dci_viol, dci_warn,
+                     exp_viol, exp_warn, dci_viol ^ exp_viol);
+            return 1;
+        end
+        $display("dci ok: viol=%07h warn=%0h err=%0d", dci_viol, dci_warn, dci_err);
+        return 0;
+    endfunction
+
     task automatic check_results();
+        if (dci_only != 0) begin
+            if (check_dci() == 0)
+                $display("PASS dci %0s: viol=%07h warn=%0h (parse=%0d/%0d t2=%0d/%0d) cycles=%0d", f_j2k,
+                         dci_viol, dci_warn, err_parse, err_parse_code, err_t2, err_t2_code, cycles);
+            return;
+        end
         if (any_end != 0) begin
             // robustness run: any clean end (done or an error flag) passes
             $display("PASS terminated: parse=%0d/%0d t2=%0d/%0d t1=%0d range=%0d ovf=%0d blocks=%0d cycles=%0d",
@@ -124,6 +156,7 @@ module tb_fe;
             return;
         end
             if (expect_err != 0) begin
+                if (check_dci() != 0) return;
                 if (err_parse || err_t2 || err_t1 || err_range)
                     $display("PASS (expected error) parse=%0d/%0d t2=%0d/%0d t1=%0d range=%0d cycles=%0d",
                              err_parse, err_parse_code, err_t2, err_t2_code, err_t1, err_range, cycles);
@@ -137,7 +170,7 @@ module tb_fe;
                 return;
             end
 
-            nexp = 0; nbad = 0;
+            nexp = 0; nbad = check_dci();
             if ($value$plusargs("CMEM=%s", f_cmem)) begin
                 fd = $fopen(f_cmem, "r");
                 if (fd == 0) $fatal(1, "cannot open %0s", f_cmem);
@@ -206,6 +239,8 @@ module tb_fe;
     integer nexp, nbad;
     integer q_w, q_h, q_nc, q_nl, q_rev, q_mct, q_p, q_s, q_e, q_m;
     string f_quant;
+    integer want_dci, want_dciw, dci_only, err_wait;
+    reg [31:0] exp_viol, exp_warn;
 
     initial begin
         stall = 0; seed = 1; nblk = -1; expect_err = 0; dbg = 0;
@@ -217,6 +252,15 @@ module tb_fe;
         void'($value$plusargs("SEED=%d", seed));
         void'($value$plusargs("NBLK=%d", nblk));
         void'($value$plusargs("EXPECT_ERR=%d", expect_err));
+        want_dci  = $value$plusargs("DCI=%h", exp_viol);
+        want_dciw = $value$plusargs("DCIW=%h", exp_warn);
+        dci_only  = 0;
+        void'($value$plusargs("DCI_ONLY=%d", dci_only));
+        lim_frame = 32'd1302083;
+        lim_comp  = 32'd1041666;
+        void'($value$plusargs("LIMF=%d", lim_frame));
+        void'($value$plusargs("LIMC=%d", lim_comp));
+        err_wait  = 0;
         if (!$value$plusargs("J2K=%s", f_j2k)) $fatal(1, "need +J2K");
         void'($urandom(seed));
 
@@ -254,8 +298,14 @@ module tb_fe;
             if (dbg != 0 && (cycles % dbg) == 0)
                 $display("[%0d] parse=%0d t2=%0d t1busy=%0d blocks=%0d in=%0d/%0d",
                          cycles, dut.u_parse.state, dut.u_t2.state, t1_busy, blocks, pos, cs_len);
-            if (err_parse || err_t2) break;
-            if (t2_done && !t1_busy && (nblk < 0 || blocks >= nblk)) begin
+            if (err_parse || err_t2) begin
+                // the front end drains the rest of the stream for the DCI checker
+                if (dci_done || want_dci == 0) break;
+                err_wait = err_wait + 1;
+                if (err_wait > 50 * cs_len + 10000) break;
+                continue;
+            end
+            if (t2_done && !t1_busy && (nblk < 0 || blocks >= nblk) && (dci_done || want_dci == 0)) begin
                 idle = idle + 1;
                 if (idle > 200) break;
             end else begin
