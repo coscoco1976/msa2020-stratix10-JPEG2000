@@ -13,6 +13,7 @@
 // dci_warn with tools/j2kref/dci_check.py --mask; +LIMF / +LIMC set the byte
 // limits (default 24 fps: 1302083 / 1041666); +DCI_ONLY=1 checks only the DCI
 // flags (decode errors allowed, nothing else compared).
+// +NSOPW=<0|1> compares warn_nsop (SOP Nsop out of sequence) with the model.
 module tb_fe;
     parameter integer COEF_W = 16;
     localparam integer NCOMP = 3;
@@ -39,7 +40,7 @@ module tb_fe;
     reg              avm_waitrequest;
 
     wire blk_done, t2_done, t1_busy;
-    wire err_parse, err_t2, err_range, err_t1, err_ovf;
+    wire err_parse, err_t2, err_range, err_t1, err_ovf, warn_nsop;
     wire [7:0] err_parse_code, err_t2_code;
     wire cfg_valid, cfg_rev, cfg_mct;
     wire [15:0] cfg_width, cfg_height;
@@ -70,6 +71,7 @@ module tb_fe;
         .blk_done(blk_done), .t2_done(t2_done), .t1_busy(t1_busy),
         .err_parse(err_parse), .err_parse_code(err_parse_code),
         .err_t2(err_t2), .err_t2_code(err_t2_code), .err_range(err_range),
+        .warn_nsop(warn_nsop),
         .err_t1(err_t1), .err_ovf(err_ovf), .err_clr(1'b0)
     );
 
@@ -171,6 +173,10 @@ module tb_fe;
             end
 
             nexp = 0; nbad = check_dci();
+            if (want_nsopw && warn_nsop != exp_nsopw) begin
+                $display("warn_nsop=%0d, model %0d", warn_nsop, exp_nsopw);
+                nbad = nbad + 1;
+            end
             if ($value$plusargs("CMEM=%s", f_cmem)) begin
                 fd = $fopen(f_cmem, "r");
                 if (fd == 0) $fatal(1, "cannot open %0s", f_cmem);
@@ -225,9 +231,9 @@ module tb_fe;
             end
             if (err_t1 || err_range) $display("note: err_t1=%0d err_range=%0d", err_t1, err_range);
             if (nbad == 0)
-                $display("PASS %0s: %0dx%0d ncomp=%0d nl=%0d %0s, %0d blocks, %0d words, ovf=%0d, %0d cycles",
+                $display("PASS %0s: %0dx%0d ncomp=%0d nl=%0d %0s, %0d blocks, %0d words, ovf=%0d, nsopw=%0d, %0d cycles",
                          f_j2k, cfg_width, cfg_height, cfg_ncomp, cfg_nl, cfg_rev ? "5/3" : "9/7",
-                         blocks, nexp, err_ovf, cycles);
+                         blocks, nexp, err_ovf, warn_nsop, cycles);
             else
                 $display("FAIL %0s: %0d problems", f_j2k, nbad);
     endtask
@@ -239,7 +245,8 @@ module tb_fe;
     integer nexp, nbad;
     integer q_w, q_h, q_nc, q_nl, q_rev, q_mct, q_p, q_s, q_e, q_m;
     string f_quant;
-    integer want_dci, want_dciw, dci_only, err_wait;
+    integer want_dci, want_dciw, dci_only, err_wait, want_nsopw;
+    reg [31:0] exp_nsopw;
     reg [31:0] exp_viol, exp_warn;
 
     initial begin
@@ -254,6 +261,7 @@ module tb_fe;
         void'($value$plusargs("EXPECT_ERR=%d", expect_err));
         want_dci  = $value$plusargs("DCI=%h", exp_viol);
         want_dciw = $value$plusargs("DCIW=%h", exp_warn);
+        want_nsopw = $value$plusargs("NSOPW=%d", exp_nsopw);
         dci_only  = 0;
         void'($value$plusargs("DCI_ONLY=%d", dci_only));
         lim_frame = 32'd1302083;

@@ -53,7 +53,9 @@
 // s_last). Bit 21 is checked per packet from tier2_packet_parser (pkt_start
 // with the packet's component and resolution, t_take = one tile-body byte
 // taken by Tier-2): it is final once Tier-2 is done, and it is left out when
-// STRUCT is set (Tier-2 may stop anywhere in a broken frame). err = |dci_viol.
+// STRUCT is set or Tier-2 stopped with an error (t2_err; Tier-2 may stop
+// anywhere in a broken frame, and the model judges only a complete packet
+// walk). err = |dci_viol.
 module dci_checker (
     input  wire        clk,
     input  wire        rst,
@@ -69,6 +71,7 @@ module dci_checker (
     input  wire [1:0]  pkt_comp,
     input  wire [2:0]  pkt_res,
     input  wire        t_take,
+    input  wire        t2_err,      // Tier-2 stopped with an error (sticky)
 
     output wire [25:0] dci_viol,
     output reg  [2:0]  dci_warn,
@@ -195,7 +198,7 @@ module dci_checker (
 
     // the tile-part content is only judged on a frame whose structure is sound
     reg [25:0] viol;
-    assign dci_viol = viol & ~({25'd0, viol[V_STRUCT]} << V_TPCONTENT);
+    assign dci_viol = viol & ~({25'd0, viol[V_STRUCT] | t2_err} << V_TPCONTENT);
 
     reg [25:0] v;   // bits set this cycle (blocking, local)
     reg [2:0]  w;

@@ -2,7 +2,10 @@
 """Bit-exact software reference for the RTL Tier-1 / coefficient / IDWT path.
 
 Scope is the project's constrained profile: one tile at origin 0, image offset 0,
-one quality layer, 32x32 code-blocks, code-block style 0, no ROI. Precincts may be
+one quality layer, 32x32 code-blocks, code-block style 0, no ROI, SOP/EPH markers
+as the COD Scod bits allow them (T.800 A.8; an SOP's Nsop that is not the packet
+index is noted, not rejected; a marker the Scod bits do not allow, or any
+FF90..FFFF inside a packet, is an error). Precincts may be
 given per resolution (the DCI 2K/4K profiles use 128x128 at resolution 0 and
 256x256 above) as long as a precinct covers at least one 32x32 code-block in
 every subband; all five progression orders; a main-header POC whose entries
@@ -157,8 +160,10 @@ class Codestream:
         self.progression, self.layers, self.mct = s[1], struct.unpack(">H", s[2:4])[0], s[4]
         self.nl, xcb, ycb, self.cblksty, self.transform = s[5], s[6], s[7], s[8], s[9]
         self.xcb, self.ycb = xcb + 2, ycb + 2
-        if scod & 0x06:
-            raise J2KError("SOP/EPH markers not supported by the reference model")
+        if scod & 0xF8:
+            raise J2KError(f"reserved Scod bits set (0x{scod:02x})")
+        self.sop = bool(scod & 0x02)   # packets may start with SOP (FF91)
+        self.eph = bool(scod & 0x04)   # packet headers end with EPH (FF92)
         self.nl = s[5]
         if self.nl > 6:
             raise J2KError("more than 6 decomposition levels not supported")
@@ -286,6 +291,9 @@ class BitReader:
             if self.pos >= len(self.d):
                 raise J2KError("packet header ran past end of tile data")
             self.buf = self.d[self.pos]
+            if prev_ff and self.buf & 0x80:
+                # a stuffed byte has its top bit clear: FF9x is a marker
+                raise J2KError(f"marker FF{self.buf:02X} inside a packet header at {self.pos - 1}")
             self.pos += 1
             self.ct = 7 if prev_ff else 8
         self.ct -= 1
@@ -439,12 +447,26 @@ def tier2(cs: Codestream) -> list[list[list[list[CodeBlock]]]]:
     cs.emit_order = []
     cs.packets = []
     cs.pkt_pos = []      # byte offset of each packet in tile_data (DCI tile-part check)
+    cs.nsop_warn = False  # an SOP's Nsop was not the packet index (decoded anyway)
+    sop, eph = getattr(cs, "sop", False), getattr(cs, "eph", False)
     for r, c, p in packet_order(cs):
         bands = res_all[c][r]
         if all(b.w == 0 or b.h == 0 for b in bands):
             continue  # empty resolution: no packet
+        pkt_no = len(cs.packets)
         cs.packets.append((r, c, p))
         cs.pkt_pos.append(pos)
+        # SOP marker segment (T.800 A.8.1): optional per packet when Scod bit 1
+        if d[pos:pos + 2] == b"\xff\x91":
+            if not sop:
+                raise J2KError(f"SOP marker at {pos} but the COD SOP bit is off")
+            if d[pos + 2:pos + 4] != b"\x00\x04":
+                raise J2KError(f"bad Lsop at {pos}")
+            if len(d) < pos + 6:
+                raise J2KError("SOP marker segment past end of tile")
+            if struct.unpack(">H", d[pos + 4:pos + 6])[0] != pkt_no & 0xFFFF:
+                cs.nsop_warn = True
+            pos += 6
         # code-blocks of this precinct, per band, raster inside the precinct
         pblk = []
         for bi, band in enumerate(bands):
@@ -481,6 +503,11 @@ def tier2(cs: Codestream) -> list[list[list[list[CodeBlock]]]]:
                     cb.npasses += n
                     contrib.append((cb, length))
         pos = br.align()
+        if eph:  # EPH (T.800 A.8.2): required after every header when Scod bit 2
+            if d[pos:pos + 2] != b"\xff\x92":
+                raise J2KError(f"EPH missing after the packet header at {pos}")
+            pos += 2
+        body = pos
         # every code-block of the packet is emitted (a non-included block
         # decodes to zeros and must still overwrite the coefficient store)
         for lst in pblk:
@@ -490,6 +517,12 @@ def tier2(cs: Codestream) -> list[list[list[list[CodeBlock]]]]:
             pos += length
         if pos > len(d):
             raise J2KError("packet body past end of tile")
+        # no marker code (FF90..FFFF) inside packet data (T.800 A.1.3)
+        k = d.find(b"\xff", body, pos)
+        while k >= 0 and k + 1 < pos:
+            if d[k + 1] >= 0x90:
+                raise J2KError(f"marker FF{d[k + 1]:02X} inside the code-block data at {k}")
+            k = d.find(b"\xff", k + 1, pos)
     return blocks
 
 
@@ -1082,7 +1115,9 @@ def cmd_vectors(args) -> int:
     meta = {"codestream": Path(args.j2k).name, "width": W, "height": H,
             "ncomp": cs.ncomp, "nl": cs.nl, "reversible": rev, "frac": FRAC,
             "cfrac": CFRAC, "blocks": nblk, "prec": cs.prec, "mct": int(bool(cs.mct)),
-            "coef_w": args.coef_w, "coef_ovf": int(ovf)}
+            "coef_w": args.coef_w, "coef_ovf": int(ovf), "sop": int(cs.sop),
+            "eph": int(cs.eph), "packets": len(cs.packets),
+            "nsop_warn": int(cs.nsop_warn)}
     for c in range(cs.ncomp):
         with (od / f"{stem}.c{c}.idwt_in.txt").open("w") as f:
             for row in mallats_in[c]:
@@ -1105,7 +1140,7 @@ def cmd_info(args) -> int:
     prog = ["LRCP", "RLCP", "RPCL", "PCRL", "CPRL"]
     print(f"{Path(args.j2k).name}: {cs.width}x{cs.height}x{cs.ncomp} NL={cs.nl} "
           f"{'5/3' if cs.transform == 1 else '9/7'} MCT={int(bool(cs.mct))} "
-          f"progression={prog[cs.progression]}")
+          f"progression={prog[cs.progression]} SOP={int(cs.sop)} EPH={int(cs.eph)}")
     for r in range(cs.nl + 1):
         ppx, ppy, pw, ph = res_precincts(cs, r)
         print(f"  resolution {r}: precinct {1 << ppx}x{1 << ppy} (PPx={ppx} PPy={ppy}), "

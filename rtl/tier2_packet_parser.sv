@@ -13,8 +13,21 @@
 // zeros, so the coefficient store never keeps data from an earlier frame.
 //
 // Profile (same as codestream_parser): one tile at the origin, one quality
-// layer, 32x32 code-blocks, no SOP/EPH. With one layer every code-block is
-// coded at most once, so Lblock and the tag trees are per packet.
+// layer, 32x32 code-blocks. With one layer every code-block is coded at most
+// once, so Lblock and the tag trees are per packet.
+//
+// SOP / EPH (T.800 A.8.1 / A.8.2, COD Scod bits 1 / 2 as cfg_sop / cfg_eph):
+// with cfg_sop a packet may start with an SOP marker segment (FF91, Lsop = 4,
+// Nsop); it is skipped. Nsop is compared with the packet's index in the tile
+// (counted from 0 over all tile-parts, mod 65536); a mismatch only sets the
+// sticky warn_nsop and the packet is decoded. With cfg_eph every packet header
+// must be followed by EPH (FF92), which is skipped. Without the Scod bit the
+// markers are errors: an SOP at a packet start, a header byte after 0xFF with
+// its top bit set (a stuffed byte never has one, so an FF91 / FF92 inside or
+// at the start of a header is caught), and FF90..FFFF in the code-block data
+// of a packet (T.800 A.1.3; covers an EPH in front of the body). The check
+// costs one cycle per packet (two when the packet starts with 0xFF) plus the
+// six SOP / two EPH bytes, nothing per header bit or body byte.
 //
 // Precincts: cfg_pp holds {PPy, PPx} per resolution (15 = one precinct). A
 // precinct of resolution r covers 2^(PPx - (r > 0)) samples of each subband,
@@ -46,8 +59,12 @@
 // included block sets err_range (sticky, review v1.0 4.2) and numbps = 1.
 //
 // err_code: 1 precinct larger than MAXCB x MAXCB code-blocks, subband wider or
-// taller than 128 code-blocks, or packet with more than MAX_DESC code-blocks, 2 tile data ended inside a packet, 3 zero bit-plane
-// tag tree overflow, 4 code-block length >= 65536 bytes.
+// taller than 128 code-blocks, or packet with more than MAX_DESC code-blocks,
+// 2 tile data ended inside a packet, 3 zero bit-plane tag tree overflow,
+// 4 code-block length >= 65536 bytes, 5 marker inside a packet header (byte
+// after 0xFF with the top bit set), 6 SOP without the Scod SOP bit or with
+// Lsop != 4, 7 EPH missing after a packet header (Scod EPH bit set),
+// 8 marker (FF90..FFFF) inside the code-block data of a packet.
 module tier2_packet_parser #(
     parameter integer MAXCB    = 64,     // max code-blocks per subband row/column
     parameter integer MAX_DESC = 8192,   // max code-blocks per packet
@@ -66,6 +83,8 @@ module tier2_packet_parser #(
     input  wire [7*8-1:0]    cfg_pp,      // {PPy, PPx} per resolution
     input  wire [3:0]        cfg_npoc,    // progression entries (1..NPOC)
     input  wire [NPOC*13-1:0] cfg_poc,    // {prog[2:0], ce[1:0], cs[1:0], re[2:0], rs[2:0]}
+    input  wire              cfg_sop,     // packets may start with SOP
+    input  wire              cfg_eph,     // packet headers end with EPH
 
     input  wire [7:0]        t_data,
     input  wire              t_valid,
@@ -94,6 +113,7 @@ module tier2_packet_parser #(
     output reg               error,
     output reg  [7:0]        err_code,
     output reg               err_range,
+    output reg               warn_nsop,   // an SOP's Nsop was not the packet index
 
     // packet start (one cycle, before its first header byte is taken), for
     // dci_checker's tile-part placement check
@@ -106,37 +126,42 @@ module tier2_packet_parser #(
     localparam integer KW  = $clog2(MAX_DESC);
     localparam integer CBW = $clog2(MAXCB) + 1;           // code-block count width
 
-    localparam [4:0] S_IDLE  = 5'd0;
-    localparam [4:0] S_PKT   = 5'd1;
-    localparam [4:0] S_PCHK  = 5'd2;
-    localparam [4:0] S_PRES  = 5'd3;
-    localparam [4:0] S_BSET  = 5'd4;
-    localparam [4:0] S_LVL   = 5'd5;
-    localparam [4:0] S_CLR   = 5'd6;
-    localparam [4:0] S_BLK   = 5'd7;
-    localparam [4:0] S_TTA   = 5'd8;
-    localparam [4:0] S_TTR   = 5'd9;
-    localparam [4:0] S_TTL   = 5'd10;
-    localparam [4:0] S_TTW   = 5'd11;
-    localparam [4:0] S_NP0   = 5'd12;
-    localparam [4:0] S_NP1   = 5'd13;
-    localparam [4:0] S_BITS  = 5'd14;
-    localparam [4:0] S_LB    = 5'd15;
-    localparam [4:0] S_STORE = 5'd16;
-    localparam [4:0] S_NBLK  = 5'd17;
-    localparam [4:0] S_ALIGN = 5'd18;
-    localparam [4:0] S_EBSET = 5'd19;
-    localparam [4:0] S_ERD   = 5'd20;
-    localparam [4:0] S_ECMD  = 5'd21;
-    localparam [4:0] S_FWD   = 5'd22;
-    localparam [4:0] S_NEXT  = 5'd23;
-    localparam [4:0] S_DRAIN = 5'd24;
-    localparam [4:0] S_DONE  = 5'd25;
-    localparam [4:0] S_ERR   = 5'd26;
-    localparam [4:0] S_TTD   = 5'd27;
-    localparam [4:0] S_ENT   = 5'd28;
-    localparam [4:0] S_CAND  = 5'd29;
-    localparam [4:0] S_ADV   = 5'd30;
+    localparam [5:0] S_IDLE  = 6'd0;
+    localparam [5:0] S_PKT   = 6'd1;
+    localparam [5:0] S_PCHK  = 6'd2;
+    localparam [5:0] S_PRES  = 6'd3;
+    localparam [5:0] S_BSET  = 6'd4;
+    localparam [5:0] S_LVL   = 6'd5;
+    localparam [5:0] S_CLR   = 6'd6;
+    localparam [5:0] S_BLK   = 6'd7;
+    localparam [5:0] S_TTA   = 6'd8;
+    localparam [5:0] S_TTR   = 6'd9;
+    localparam [5:0] S_TTL   = 6'd10;
+    localparam [5:0] S_TTW   = 6'd11;
+    localparam [5:0] S_NP0   = 6'd12;
+    localparam [5:0] S_NP1   = 6'd13;
+    localparam [5:0] S_BITS  = 6'd14;
+    localparam [5:0] S_LB    = 6'd15;
+    localparam [5:0] S_STORE = 6'd16;
+    localparam [5:0] S_NBLK  = 6'd17;
+    localparam [5:0] S_ALIGN = 6'd18;
+    localparam [5:0] S_EBSET = 6'd19;
+    localparam [5:0] S_ERD   = 6'd20;
+    localparam [5:0] S_ECMD  = 6'd21;
+    localparam [5:0] S_FWD   = 6'd22;
+    localparam [5:0] S_NEXT  = 6'd23;
+    localparam [5:0] S_DRAIN = 6'd24;
+    localparam [5:0] S_DONE  = 6'd25;
+    localparam [5:0] S_ERR   = 6'd26;
+    localparam [5:0] S_TTD   = 6'd27;
+    localparam [5:0] S_ENT   = 6'd28;
+    localparam [5:0] S_CAND  = 6'd29;
+    localparam [5:0] S_ADV   = 6'd30;
+    localparam [5:0] S_SOP0  = 6'd31;   // packet start: first byte 0xFF?
+    localparam [5:0] S_SOP1  = 6'd32;   // second byte: 0x91 = SOP
+    localparam [5:0] S_SOPB  = 6'd33;   // Lsop, Nsop
+    localparam [5:0] S_EPH0  = 6'd34;   // EPH after the header
+    localparam [5:0] S_EPH1  = 6'd35;
 
     // return points of the tag tree and multi-bit reads
     localparam [2:0] R_INC  = 3'd0;
@@ -146,7 +171,7 @@ module tier2_packet_parser #(
     localparam [2:0] R_NP7  = 3'd4;
     localparam [2:0] R_LEN  = 3'd5;
 
-    reg [4:0]  state;
+    reg [5:0]  state;
 
     // packet loop
     reg [2:0]  p_r;
@@ -207,6 +232,13 @@ module tier2_packet_parser #(
     // code-block descriptor RAM: {inc, zbp[5:0], npasses[7:0], length[15:0]}
     reg [30:0] desc [0:MAX_DESC-1];
     reg [30:0] desc_rd;
+
+    // SOP / EPH and marker checks
+    reg [15:0] pkt_no;        // packets started in the tile
+    reg [15:0] pkt_cur;       // index of the current packet
+    reg [1:0]  sop_i;         // SOP segment byte (Lsop hi, lo, Nsop hi, lo)
+    reg [7:0]  sop_hi;
+    reg        fwd_ff;        // previous code-block data byte was 0xFF
 
     // bit reader
     reg [7:0]  bbuf;
@@ -361,11 +393,19 @@ module tier2_packet_parser #(
     wire take     = want_bit && bit_ok;
     wire starved  = t_eoc && !t_valid;
 
-    assign t_ready = (state == S_FWD)   ? o_ready :
+    // body bytes are offered only while the block has some left, so a consumer
+    // that keeps o_ready high does not take the next block's or packet's bytes
+    wire   fwd_on  = (state == S_FWD) && (fwd_cnt != 16'd0);
+    assign t_ready = (state == S_FWD)   ? (o_ready && fwd_on) :
                      (state == S_ALIGN) ? (bbuf == 8'hFF) :
                      (state == S_DRAIN) ? 1'b1 :
+                     (state == S_SOP0)  ? (t_data == 8'hFF) :
+                     (state == S_SOP1)  ? (t_data == 8'h91 && cfg_sop) :
+                     (state == S_SOPB || state == S_EPH0 || state == S_EPH1) ? 1'b1 :
                      (want_bit && need_fetch);
-    assign o_valid = (state == S_FWD) && t_valid;
+    // a fetched header byte that follows 0xFF must be a stuffed byte (top bit 0)
+    wire hdr_mark = take && need_fetch && (bbuf == 8'hFF) && t_data[7];
+    assign o_valid = fwd_on && t_valid;
     assign o_data  = t_data;
 
     // tag tree address of the current level
@@ -460,6 +500,12 @@ module tier2_packet_parser #(
             error      <= 1'b0;
             err_code   <= 8'd0;
             err_range  <= 1'b0;
+            warn_nsop  <= 1'b0;
+            pkt_no     <= 16'd0;
+            pkt_cur    <= 16'd0;
+            sop_i      <= 2'd0;
+            sop_hi     <= 8'd0;
+            fwd_ff     <= 1'b0;
             pkt_start  <= 1'b0;
             pkt_comp   <= 2'd0;
             pkt_res    <= 3'd0;
@@ -625,11 +671,66 @@ module tier2_packet_parser #(
                              (ccnt_x[2] == 12'd0 || ccnt_y[2] == 12'd0)) begin
                     state <= S_NEXT;               // empty resolution: no packet
                 end else begin
-                    state     <= S_PRES;
+                    state     <= S_SOP0;
                     pkt_start <= 1'b1;
                     pkt_comp  <= p_c;
                     pkt_res   <= p_r;
+                    pkt_cur   <= pkt_no;
+                    pkt_no    <= pkt_no + 16'd1;
                 end
+            end
+
+            // ------------------------------------------------ SOP (packet start)
+            // An SOP starts with FF91; a packet header can start with 0xFF but
+            // the byte after it is a stuffed byte (top bit 0), so two bytes of
+            // look-ahead tell them apart. Bytes are taken only when they are
+            // an SOP; a header byte 0xFF is handed to the bit reader.
+            S_SOP0: if (t_valid) begin
+                state <= (t_data == 8'hFF) ? S_SOP1 : S_PRES;   // 0xFF taken
+            end else if (starved) begin
+                state    <= S_ERR;
+                error    <= 1'b1;
+                err_code <= 8'd2;
+            end
+            S_SOP1: if (t_valid) begin
+                if (t_data == 8'h91) begin
+                    if (cfg_sop) begin
+                        sop_i <= 2'd0;
+                        state <= S_SOPB;
+                    end else begin
+                        state    <= S_ERR;
+                        error    <= 1'b1;
+                        err_code <= 8'd6;
+                    end
+                end else begin
+                    bbuf  <= 8'hFF;              // first header byte
+                    bct   <= 4'd8;
+                    state <= S_PRES;
+                end
+            end else if (starved) begin
+                state    <= S_ERR;
+                error    <= 1'b1;
+                err_code <= 8'd2;
+            end
+            S_SOPB: if (t_valid) begin
+                sop_i <= sop_i + 2'd1;
+                case (sop_i)
+                2'd0: if (t_data != 8'h00) begin
+                    state <= S_ERR; error <= 1'b1; err_code <= 8'd6;
+                end
+                2'd1: if (t_data != 8'h04) begin
+                    state <= S_ERR; error <= 1'b1; err_code <= 8'd6;
+                end
+                2'd2: sop_hi <= t_data;
+                default: begin
+                    if ({sop_hi, t_data} != pkt_cur) warn_nsop <= 1'b1;
+                    state <= S_PRES;
+                end
+                endcase
+            end else if (starved) begin
+                state    <= S_ERR;
+                error    <= 1'b1;
+                err_code <= 8'd2;
             end
             S_PRES: if (take) begin
                 present <= bit_val;
@@ -833,10 +934,11 @@ module tier2_packet_parser #(
             // ------------------------------------------------ end of header
             S_ALIGN: begin
                 if (bbuf != 8'hFF) begin
-                    bct   <= 4'd0;
-                    bi    <= 2'd0;
-                    ke    <= '0;
-                    state <= S_EBSET;
+                    bct    <= 4'd0;
+                    bi     <= 2'd0;
+                    ke     <= '0;
+                    fwd_ff <= 1'b0;
+                    state  <= cfg_eph ? S_EPH0 : S_EBSET;
                 end else if (t_valid) begin
                     bbuf  <= 8'd0;        // stuffed byte consumed (t_ready)
                 end else if (starved) begin
@@ -844,6 +946,21 @@ module tier2_packet_parser #(
                     error    <= 1'b1;
                     err_code <= 8'd2;
                 end
+            end
+
+            // ------------------------------------------------ EPH
+            S_EPH0, S_EPH1: if (t_valid) begin
+                if (t_data != ((state == S_EPH0) ? 8'hFF : 8'h92)) begin
+                    state    <= S_ERR;
+                    error    <= 1'b1;
+                    err_code <= 8'd7;
+                end else begin
+                    state <= (state == S_EPH0) ? S_EPH1 : S_EBSET;
+                end
+            end else if (starved) begin
+                state    <= S_ERR;
+                error    <= 1'b1;
+                err_code <= 8'd7;
             end
 
             // ------------------------------------------------ dispatch
@@ -911,6 +1028,12 @@ module tier2_packet_parser #(
                     end
                 end else if (t_valid && o_ready) begin
                     fwd_cnt <= fwd_cnt - 16'd1;
+                    fwd_ff  <= (t_data == 8'hFF);
+                    if (fwd_ff && t_data >= 8'h90) begin   // marker in the data
+                        state    <= S_ERR;
+                        error    <= 1'b1;
+                        err_code <= 8'd8;
+                    end
                 end else if (starved) begin
                     state    <= S_ERR;
                     error    <= 1'b1;
@@ -930,6 +1053,12 @@ module tier2_packet_parser #(
             default: ;   // S_DONE, S_ERR
             endcase
 
+            // marker inside the packet header
+            if (hdr_mark) begin
+                state    <= S_ERR;
+                error    <= 1'b1;
+                err_code <= 8'd5;
+            end
             // header ran out of data
             if (want_bit && need_fetch && starved) begin
                 state    <= S_ERR;

@@ -28,7 +28,8 @@ same input bytes.
 | `pixel_out.sv` | per pixel: inverse ICT (9/7) or RCT (5/3) when MCT is set, rounding of the fraction bits, DC level shift, clamp to the component precision; valid/ready stream, one pixel per cycle | `tb_pix` on every image |
 
 Profile: one tile at the image origin, one quality layer, 32×32 code-blocks,
-code-block style 0, no ROI, NL ≤ 6, precision ≤ 16 bits, no SOP/EPH,
+code-block style 0, no ROI, NL ≤ 6, precision ≤ 16 bits, SOP/EPH as the
+COD Scod bits allow them (skipped in Tier-2, see below),
 Psot ≠ 0. Precincts: default or user sizes of at least 32×32 in the subband
 (PP ≥ 5 at resolution 0, ≥ 6 above), which covers the DCI 2K/4K settings
 (128×128 at the lowest resolution, 256×256 above). MCT 0 or 1 (ICT with 9/7,
@@ -60,9 +61,13 @@ where the usual checklists differ from the texts:
 
 - PLT is optional (A.46), PLM is not mentioned anywhere and is allowed; PPM
   and PPT are forbidden. TLM is required (DCI 4.3.3).
-- SOP/EPH are optional (Scod = 0000 0esp). The decoder itself still rejects
-  them (`codestream_parser` `err_code`, j2kref too), so a conforming frame with
-  SOP/EPH is flagged as conforming by the checker but not decoded yet.
+- SOP/EPH are optional (Scod = 0000 0esp), and the decoder takes them:
+  `codestream_parser` passes the Scod bits on as `cfg_sop`/`cfg_eph` and
+  `tier2_packet_parser` skips an SOP at a packet start (Lsop must be 4; an
+  Nsop that is not the packet index only sets the sticky `warn_nsop`) and
+  the EPH after each header (required when the bit is set). A marker the Scod
+  bits do not allow is an error (Tier-2 `err_code` 5, 6, 8; 7 = EPH missing),
+  in j2kref too. Cost: one cycle per packet plus the marker bytes.
 - 5/3 is allowed by A.46; it is only a warning here because DCPs use 9/7.
 - The byte limits include all headers; the per-component limit is applied to
   the Psot of each of the first three tile-parts (for 4K: the 2K part). Defaults
