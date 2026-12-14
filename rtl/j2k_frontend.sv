@@ -81,6 +81,7 @@ module j2k_frontend #(
     output wire                     err_t2,
     output wire [7:0]               err_t2_code,
     output wire                     err_range,
+    output wire                     warn_nsop,      // SOP Nsop out of sequence (decoded anyway)
     output wire                     err_t1,
     output wire                     err_ovf,
     input  wire                     err_clr
@@ -91,6 +92,7 @@ module j2k_frontend #(
     wire [7*8-1:0] cfg_pp;
     wire [3:0] cfg_npoc;
     wire [8*13-1:0] cfg_poc;
+    wire       cfg_sop, cfg_eph;
 
     wire [7:0] t_data;
     wire       t_valid, t_ready, t_eoc;
@@ -110,6 +112,7 @@ module j2k_frontend #(
         .lim_frame(lim_frame), .lim_comp(lim_comp),
         .pkt_start(pkt_start), .pkt_comp(pkt_comp), .pkt_res(pkt_res),
         .t_take(t_valid && t_ready),
+        .t2_err(err_t2),
         .dci_viol(dci_viol), .dci_warn(dci_warn), .dci_done(dci_done), .dci_is4k(dci_is4k)
     );
     assign dci_err = |dci_viol;
@@ -122,6 +125,7 @@ module j2k_frontend #(
         .cfg_nl(cfg_nl), .cfg_prog(cfg_prog), .cfg_guard(cfg_guard), .cfg_rev(cfg_rev),
         .cfg_expn(cfg_expn), .cfg_mant(cfg_mant), .cfg_mct(cfg_mct),
         .cfg_pp(cfg_pp), .cfg_npoc(cfg_npoc), .cfg_poc(cfg_poc),
+        .cfg_sop(cfg_sop), .cfg_eph(cfg_eph),
         .tile_data(t_data), .tile_valid(t_valid), .tile_ready(t_ready), .tile_eoc(t_eoc),
         .done(ps_done), .error(err_parse), .err_code(err_parse_code)
     );
@@ -143,6 +147,7 @@ module j2k_frontend #(
         .cfg_ncomp(cfg_ncomp), .cfg_nl(cfg_nl),
         .cfg_guard(cfg_guard), .cfg_expn(cfg_expn),
         .cfg_pp(cfg_pp), .cfg_npoc(cfg_npoc), .cfg_poc(cfg_poc),
+        .cfg_sop(cfg_sop), .cfg_eph(cfg_eph),
         .t_data(t_data), .t_valid(t_valid), .t_ready(t_ready), .t_eoc(t_eoc),
         .cmd_valid(c_valid), .cmd_ready(c_ready), .cmd_w(c_w), .cmd_h(c_h),
         .cmd_orient(c_orient), .cmd_numbps(c_numbps), .cmd_npasses(c_npasses),
@@ -150,6 +155,7 @@ module j2k_frontend #(
         .cmd_cbx(c_cbx), .cmd_cby(c_cby),
         .o_data(b_data), .o_valid(b_valid), .o_ready(b_ready),
         .done(t2_done), .error(err_t2), .err_code(err_t2_code), .err_range(err_range),
+        .warn_nsop(warn_nsop),
         .pkt_start(pkt_start), .pkt_comp(pkt_comp), .pkt_res(pkt_res)
     );
 

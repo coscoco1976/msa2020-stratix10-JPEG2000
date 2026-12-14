@@ -12,7 +12,9 @@
 //   SIZ   one tile covering the image, all offsets 0, 1..NCOMP components,
 //         no subsampling, precision 1..16 bits, width/height <= MAXDIM
 //   COD   1 quality layer, MCT 0 or 1 (1 needs three components), NL <= 6,
-//         32x32 code-blocks, code-block style 0, no SOP/EPH, progression 0..4,
+//         32x32 code-blocks, code-block style 0, SOP/EPH allowed (Scod bits
+//         1/2, passed on as cfg_sop/cfg_eph; tier2_packet_parser skips them),
+//         progression 0..4,
 //         precincts default or given per resolution with PPx/PPy >= 5 at
 //         r = 0 and >= 6 above (a precinct holds whole 32x32 code-blocks in
 //         every subband; DCI uses 7 at r = 0 and 8 above)
@@ -65,6 +67,8 @@ module codestream_parser #(
     output reg  [2:0]           cfg_guard,
     output reg                  cfg_rev,       // 1 = 5/3 reversible, 0 = 9/7
     output reg                  cfg_mct,       // 1 = inverse ICT (9/7) / RCT (5/3)
+    output reg                  cfg_sop,       // Scod bit 1: packets may start with SOP
+    output reg                  cfg_eph,       // Scod bit 2: packet headers end with EPH
     output wire [7*8-1:0]       cfg_pp,        // {PPy, PPx} per resolution
     output reg  [3:0]           cfg_npoc,
     output wire [NPOC*13-1:0]   cfg_poc,
@@ -240,6 +244,8 @@ module codestream_parser #(
             cfg_guard  <= 3'd0;
             cfg_rev    <= 1'b0;
             cfg_mct    <= 1'b0;
+            cfg_sop    <= 1'b0;
+            cfg_eph    <= 1'b0;
             cfg_npoc   <= 4'd1;
             have_poc   <= 1'b0;
             npoc_raw   <= 4'd0;
@@ -475,7 +481,9 @@ module codestream_parser #(
                     case (idx)
                     16'd0: begin
                         scod_prec <= s_data[0];
-                        bad = (s_data[7:1] != 7'd0);        // SOP/EPH/other
+                        cfg_sop   <= s_data[1];
+                        cfg_eph   <= s_data[2];
+                        bad = (s_data[7:3] != 5'd0);        // Scod bits 3..7 reserved
                         for (i = 0; i < 7; i = i + 1)
                             pp_a[i] <= 8'hFF;                // default precincts
                     end

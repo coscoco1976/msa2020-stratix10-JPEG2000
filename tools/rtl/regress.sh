@@ -17,6 +17,8 @@
 #   5. simulate with Verilator and compare bit by bit with the model:
 #        tb_t1   t1_core + mq_decoder, every code-block, with and without stalls
 #        tb_idwt idwt97 per component (5/3 and 9/7), random waitrequest/latency
+#        tb_t2_markers  tier2_packet_parser SOP/EPH paths that OpenJPEG never
+#                produces (header starting with 0xFF, Lsop, marker errors)
 #        tb_fe   j2k_frontend (codestream_parser -> tier2_packet_parser ->
 #                t1_core -> coef_writer) on the whole .j2k, COEF_W 16 and 32,
 #                and the image/quantisation parameters it publishes
@@ -164,7 +166,7 @@ for n in $OKS $ERRS; do
 done
 for n in $OKS; do
     case "$n" in
-        dci*) run_sim "model dci $n conforms" "$PY" "$DCI_CHECK" "$STREAMS/$n.j2k" --expect - - ;;
+        dci*|*_dci[24]k_*|sopeph2k_*) run_sim "model dci $n conforms" "$PY" "$DCI_CHECK" "$STREAMS/$n.j2k" --expect - - ;;
     esac
 done
 # each mutant must raise the rules it names in the model ("-": none)
@@ -198,6 +200,7 @@ build() {
 }
 build t1   --top-module tb_t1 "$ROOT/tb/t1/tb_t1.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv"
 build idwt --top-module tb_idwt "$ROOT/tb/idwt/tb_idwt.sv" "$RTL/idwt97.sv"
+build t2mk --top-module tb_t2_markers "$ROOT/tb/t2/tb_t2_markers.sv" "$RTL/tier2_packet_parser.sv"
 FE_SRC=("$ROOT/tb/fe/tb_fe.sv" "$RTL/j2k_frontend.sv" "$RTL/dci_checker.sv" "$RTL/codestream_parser.sv"
         "$RTL/tier2_packet_parser.sv" "$RTL/t1_core.sv" "$RTL/mq_decoder.sv" "$RTL/coef_writer.sv")
 build fe16 --top-module tb_fe "${FE_SRC[@]}"
@@ -213,6 +216,9 @@ SIM_FE32="$WORK/obj_fe32/sim"
 SIM_DQ16="$WORK/obj_dq16/sim"
 SIM_DQ32="$WORK/obj_dq32/sim"
 SIM_PIX="$WORK/obj_pix/sim"
+
+say "== tier2 SOP/EPH (directed)"
+run_sim "t2 sop-eph directed" "$WORK/obj_t2mk/sim"
 
 say "== t1_core (every code-block)"
 for n in $OKS; do
@@ -233,10 +239,11 @@ done
 say "== front end (codestream -> coefficient store)"
 for n in $OKS; do
     nb=$(grep -c '^B' "$V16/$n.t1.txt")
+    nsopw=$("$PY" -c "import json,sys; print(json.load(open(sys.argv[1]))['nsop_warn'])" "$V16/$n.meta.json")
     # shellcheck disable=SC2046
     run_sim "fe16 $n" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V16/$n.layout.txt" \
         +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +QUANT="$V16/$n.quant.txt" +STALL=20 +SEED=5 \
-        $(dci_args "$n")
+        +NSOPW="$nsopw" $(dci_args "$n")
     if [ "$QUICK" = 0 ]; then
         run_sim "fe16 $n nostall" "$SIM_FE16" +J2K="$STREAMS/$n.j2k" +LAYOUT="$V16/$n.layout.txt" \
             +CMEM="$V16/$n.cmem.txt" +NBLK="$nb" +STALL=0

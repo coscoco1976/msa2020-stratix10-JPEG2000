@@ -257,7 +257,7 @@ def check(d: bytes, lim_frame: int, lim_comp: int, content: bool = True) -> Repo
                     if scod & 0xF8 or not scod & 1:
                         rep.v("SCOD", f"Scod=0x{scod:02x}, need 0000 0esp with p=1")
                     if scod & 0x06:
-                        rep.i("SOP/EPH markers are on (allowed by DCI; this decoder rejects them)")
+                        rep.i("SOP/EPH markers are on (allowed by DCI, skipped by the decoder)")
                     if s[1] != 4:
                         rep.v("PROG", f"progression {['LRCP', 'RLCP', 'RPCL', 'PCRL', 'CPRL'][s[1]] if s[1] < 5 else s[1]}, need CPRL")
                     nly = struct.unpack(">H", s[2:4])[0]
@@ -390,7 +390,7 @@ def check(d: bytes, lim_frame: int, lim_comp: int, content: bool = True) -> Repo
             import j2kref  # same directory
             cs = j2kref.Codestream(d)
             j2kref.tier2(cs)
-        except Exception as e:  # outside the decoder profile: the RTL does not walk packets either
+        except Exception as e:  # outside the profile or Tier-2 error: the RTL leaves bit 21 out too
             rep.i(f"tile-part content not checked ({e})")
         else:
             ends, acc = [], 0

@@ -12,7 +12,12 @@ three components, several tile-parts and blocks that are not included, and
 the DCI codestream features: OpenJPEG's -cinema2K / -cinema4K profiles
 (128/256 precincts, CPRL, ICT, one tile-part per component, TLM, and for 4K a
 main-header POC) at reduced picture sizes, other precinct sizes in every
-progression order, RCT, and a POC in the first tile-part header.
+progression order, RCT, a POC in the first tile-part header, and SOP/EPH
+markers (opj_compress -SOP / -EPH) on 2K and 4K (with POC) cinema streams and
+on 5/3 streams. Derived streams check the SOP/EPH rules: a marker that the COD
+Scod bits do not announce, a missing EPH and a bad Lsop must be rejected; an
+Nsop out of sequence decodes normally and only sets a warning (the name
+starts with "nsop_"; tools/j2kref vectors meta "nsop_warn").
 MCT is off (-mct 0) unless the options name -mct or a cinema profile.
 """
 from __future__ import annotations
@@ -33,6 +38,7 @@ QUICK = [
     ("tex100x75_97", "100x75",  "texture",  3, "-I -r 4 -n 6", "ok", 1),
     ("rnd64_53_cprl", "64x64",  "random",   3, "-n 6 -p CPRL", "ok", 0),
     ("dci2k_256x136", "256x136", "texture", 3, "-cinema2K 24", "ok", 1),
+    ("sopeph2k_256x136", "256x136", "random", 3, "-cinema2K 24 -SOP -EPH", "ok", 1),
 ]
 P256 = ",".join(["[256,256]"] * 5 + ["[128,128]"])
 FULL = QUICK + [
@@ -47,7 +53,6 @@ FULL = QUICK + [
     ("grad160x120_97_q", "160x120", "gradient", 3, "-I -r 2 -n 5 -p CPRL", "ok", 1),
     # outside the supported profile: must fail closed
     ("err_cblk64",   "64x64",   "gradient", 3, "-n 6 -b 64,64", "err", 0),
-    ("err_sop",      "64x64",   "gradient", 3, "-n 6 -SOP", "err", 0),
     ("err_layers",   "64x64",   "gradient", 3, "-I -r 20,10,4 -n 6", "err", 0),
     ("err_precinct", "128x128", "gradient", 3, "-n 6 -c [64,64]", "err", 0),
     # DCI codestream features (reduced picture sizes, see the module docstring)
@@ -72,6 +77,20 @@ FULL = QUICK + [
      "-n 4 -POC T1=0,0,1,4,2,LRCP/T1=0,2,1,4,3,PCRL", "ok", 0),
     ("err_prec32",    "128x128", "gradient", 3, "-n 3 -c [32,32]", "err", 0),
     ("err_poc_ovl",   "128x128", "gradient", 3, "-n 3 -POC T1=0,0,1,3,3,LRCP/T1=2,0,1,4,3,CPRL", "err", 0),
+    # SOP / EPH (DCI allows both, ISO 15444-1 A.6.1 Scod bits 1 and 2)
+    ("sop64_53",      "64x64",   "gradient", 3, "-n 6 -SOP", "ok", 0),
+    ("eph96x40_97",   "96x40",   "lines",    3, "-I -r 10 -n 3 -EPH", "ok", 1),
+    ("sopeph_poc_53", "300x200", "extremes", 3,
+     "-n 4 -SOP -EPH -POC T1=0,0,1,4,2,LRCP/T1=0,2,1,4,3,PCRL", "ok", 0),
+    ("sopeph_rpcl_rct", "300x200", "random", 3,
+     "-n 4 -c [128,128],[256,64],[256,128],[64,64] -p RPCL -mct 1 -SOP -EPH", "ok", 0),
+    ("sop_dci2k_600x330", "600x330", "texture", 3, "-cinema2K 24 -SOP", "ok", 1),
+    ("eph_dci2k_600x330", "600x330", "gradient", 3, "-cinema2K 24 -EPH", "ok", 1),
+    ("sopeph_dci2k_600x330", "600x330", "random", 3, "-cinema2K 24 -SOP -EPH", "ok", 1),
+    ("sop_dci4k_520x300", "520x300", "random", 3, "-cinema4K -SOP", "ok", 1),
+    ("eph_dci4k_520x300", "520x300", "texture", 3, "-cinema4K -EPH", "ok", 1),
+    ("sopeph_dci4k_520x300", "520x300", "gradient", 3, "-cinema4K -SOP -EPH", "ok", 1),
+    ("sopeph_dci4k_nl6_600x330", "600x330", "texture", 3, "-cinema4K -n 7 -SOP -EPH", "ok", 1),
 ]
 
 
@@ -80,6 +99,53 @@ def write_pgm(path: Path, w: int, h: int, plane: list[int]) -> None:
         f.write(f"P5\n{w} {h}\n{MAX_SAMPLE}\n".encode("ascii"))
         for v in plane:
             f.write(struct.pack(">H", v))
+
+
+def scod_pos(d: bytes) -> int:
+    """Offset of Scod in the main-header COD."""
+    return d.index(b"\xff\x52") + 4
+
+
+def sop_eph_derived(out: Path) -> list[str]:
+    """Streams derived from the SOP/EPH streams (see the module docstring)."""
+    lines = []
+
+    def put(name: str, data: bytes, kind: str, tol: int, gold: str = "") -> None:
+        (out / f"{name}.j2k").write_bytes(data)
+        if gold:
+            (out / f"{name}.ppm").write_bytes((out / f"{gold}.ppm").read_bytes())
+        lines.append(f"{name} {kind} {tol}")
+
+    # SOP markers present, Scod SOP bit cleared (5/3 and a DCI 4K stream)
+    for base in ("sop64_53", "sopeph_dci4k_520x300"):
+        d = bytearray((out / f"{base}.j2k").read_bytes())
+        d[scod_pos(d)] &= ~0x02
+        put(f"err_sopbit_{base}", bytes(d), "err", 0)
+    # EPH markers present, Scod EPH bit cleared
+    for base in ("eph96x40_97", "eph_dci2k_600x330"):
+        d = bytearray((out / f"{base}.j2k").read_bytes())
+        d[scod_pos(d)] &= ~0x04
+        put(f"err_ephbit_{base}", bytes(d), "err", 0)
+    # Scod EPH bit set on a stream without EPH markers
+    d = bytearray((out / "sop64_53.j2k").read_bytes())
+    d[scod_pos(d)] |= 0x04
+    put("err_ephmiss", bytes(d), "err", 0)
+    # Lsop != 4 in the third packet
+    d = bytearray((out / "sopeph_poc_53.j2k").read_bytes())
+    k = -1
+    for _ in range(3):
+        k = d.index(b"\xff\x91\x00\x04", k + 1)
+    d[k + 3] = 5
+    put("err_lsop", bytes(d), "err", 0)
+    # Nsop out of sequence (every Nsop 0x1234): decodes, warning only
+    for base, tol in (("sopeph_poc_53", 0), ("sopeph_dci2k_600x330", 1)):
+        d = bytearray((out / f"{base}.j2k").read_bytes())
+        k = d.find(b"\xff\x91\x00\x04")
+        while k >= 0:
+            d[k + 4:k + 6] = b"\x12\x34"
+            k = d.find(b"\xff\x91\x00\x04", k + 6)
+        put(f"nsop_{base}", bytes(d), "ok", tol, gold=base)
+    return lines
 
 
 def run(argv: list[str]) -> None:
@@ -126,6 +192,7 @@ def main() -> int:
             d[p] = rng.randrange(256)
         (args.out / "fuzz_tex.j2k").write_bytes(bytes(d))
         lines.append("fuzz_tex fuzz 0")
+        lines += sop_eph_derived(args.out)
     (args.out / "streams.txt").write_text("\n".join(lines) + "\n")
     print(f"{len(lines)} streams in {args.out}")
     return 0
